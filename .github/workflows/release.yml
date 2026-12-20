@@ -136,9 +136,43 @@ jobs:
           name: dist-${{ matrix.target }}
           path: dist/*
 
+  android:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-36 build-tools;36.0.0"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+      - name: Extract package version
+        id: meta
+        run: |
+          ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+      - name: Test and assemble Android APK
+        run: gradle -p android testDebugUnitTest assembleDebug --no-daemon
+      - name: Package Android APK
+        run: |
+          set -euo pipefail
+          VER="${{ steps.meta.outputs.version }}"
+          mkdir -p dist
+          cp android/app/build/outputs/apk/debug/app-debug.apk "dist/lilyco42-app-${VER}-android-universal.apk"
+          test -s "dist/lilyco42-app-${VER}-android-universal.apk"
+          (cd dist && sha256sum "lilyco42-app-${VER}-android-universal.apk" > "lilyco42-app-${VER}-android-universal.apk.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-android-universal
+          path: dist/*
+
   publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, android]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

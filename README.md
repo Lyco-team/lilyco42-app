@@ -16,6 +16,7 @@ Download from [GitHub Releases](https://github.com/Lyco-team/lilyco42-app/releas
 - **Windows (`x86_64`)**: Run `lilyco42-app-<ver>-windows-x86_64.msi` (uses built-in WebView2; per-user install, no admin required).
 - **Linux (`x86_64`)**: `chmod +x lilyco42-app-<ver>-linux-x86_64.AppImage && ./lilyco42-app-<ver>-linux-x86_64.AppImage` (requires system `libgtk-3` & `libwebkit2gtk-4.1`).
 - **macOS (`arm64`)**: Open `lilyco42-app-<ver>-macos-arm64.dmg` and drag `Lilyco.app` to `Applications` (unsigned community build; if Gatekeeper prompts, allow in System Settings → Privacy & Security).
+- **Android (`universal`)**: Install `lilyco42-app-<ver>-android-universal.apk` (Android 7.0+ / API 24+; debug-signed community APK with origin sandbox, offline Chinese retry fallback, and file upload support).
 
 ## Development
 
