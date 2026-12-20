@@ -181,6 +181,43 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
+      - name: Generate lilyco-update latest.json
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib
+
+          tag = os.environ["TAG"]
+          ver = tag.lstrip("v")
+          repo = os.environ["REPO"]
+          root = pathlib.Path("release-assets")
+          mapping = [
+              ("linux-x64", f"lilyco42-app-{ver}-linux-x86_64.AppImage"),
+              ("windows-x64", f"lilyco42-app-{ver}-windows-x86_64.msi"),
+              ("macos-universal", f"lilyco42-app-{ver}-macos-arm64.dmg"),
+              ("android-universal", f"lilyco42-app-{ver}-android-universal.apk"),
+          ]
+          assets = []
+          for platform, filename in mapping:
+              p = root / filename
+              if not p.exists():
+                  raise SystemExit(f"missing expected release asset: {p}")
+              data = p.read_bytes()
+              assets.append({
+                  "platform": platform,
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{filename}",
+                  "sha256": hashlib.sha256(data).hexdigest(),
+                  "size": len(data),
+              })
+          manifest = {
+              "version": ver,
+              "notes_url": f"https://github.com/{repo}/releases/tag/{tag}",
+              "assets": assets,
+          }
+          (root / "latest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          PY
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
