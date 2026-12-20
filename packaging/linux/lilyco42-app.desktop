@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Lilyco
+Comment=Official lightweight desktop client for lilyco42.top
+Exec=lilyco42-app
+Icon=lilyco42-app
+Categories=Network;Utility;
+Terminal=false
+StartupWMClass=lilyco42-app

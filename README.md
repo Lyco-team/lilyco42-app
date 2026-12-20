@@ -4,19 +4,24 @@ Official lightweight native desktop client for [lilyco42.top](https://lilyco42.t
 
 ## Features
 
-- **Single-binary native desktop app** (Windows, macOS, Linux) — no Electron runtime bundled.
+- **Native OS installers & single binary**: Windows `.msi` (Start Menu + upgrade/uninstall), Linux `.AppImage` (with `.desktop` & icon), macOS `.dmg` (`Lilyco.app`), plus supplemental `.zip`/`.tar.gz` archives.
 - **Strict origin sandbox** via `lilyco-webview-core`: allows `https://lilyco42.top` and official first-party subdomains (`moji`, `music`, `cutout`, `2fa.lilyco42.top`), blocking untrusted origins and arbitrary popups.
 - **Persistent login & preferences**: isolated per-app WebView profile directory (`~/.lilyco-webview/profiles/top.lilyco42.portal` / `%LOCALAPPDATA%\lilyco-webview\profiles\top.lilyco42.portal`).
 - **Embedded manifest & icon**: double-click to launch directly.
 
-## Build locally
+## Installation & System Requirements
+
+Download from [GitHub Releases](https://github.com/Lyco-team/lilyco42-app/releases) (every artifact includes a `.sha256` checksum):
+
+- **Windows (`x86_64`)**: Run `lilyco42-app-<ver>-windows-x86_64.msi` (uses built-in WebView2; per-user install, no admin required).
+- **Linux (`x86_64`)**: `chmod +x lilyco42-app-<ver>-linux-x86_64.AppImage && ./lilyco42-app-<ver>-linux-x86_64.AppImage` (requires system `libgtk-3` & `libwebkit2gtk-4.1`).
+- **macOS (`arm64`)**: Open `lilyco42-app-<ver>-macos-arm64.dmg` and drag `Lilyco.app` to `Applications` (unsigned community build; if Gatekeeper prompts, allow in System Settings → Privacy & Security).
+
+## Development
 
 ```bash
+cargo fmt --all -- --check
 cargo test
-cargo build --release
-./target/release/lilyco42-app
 ```
 
-## Releases
-
-Download prebuilt binaries for Linux (`x86_64`), Windows (`x86_64`), and macOS (`arm64`) from [GitHub Releases](https://github.com/Lyco-team/lilyco42-app/releases).
+See [docs/DESIGN.md](docs/DESIGN.md) for architecture and security boundaries.
