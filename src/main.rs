@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod updater;
+
 use lilyco_webview_core::Manifest;
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -28,6 +30,7 @@ const EXTERNAL_CHECKOUT_HOSTS: &[&str] = &[
 
 enum UserEvent {
     Navigate(String),
+    UpdateAvailable(updater::UpdateNotice),
 }
 
 fn allows_external_checkout(raw: &str) -> bool {
@@ -66,7 +69,9 @@ fn load_window_icon() -> Option<Icon> {
     let rgba = match info.color_type {
         png::ColorType::Rgba => bytes.to_vec(),
         png::ColorType::Rgb => bytes
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 255])
             .collect(),
         _ => return None,
@@ -74,24 +79,69 @@ fn load_window_icon() -> Option<Icon> {
     Icon::from_rgba(rgba, info.width, info.height).ok()
 }
 
-fn profile_dir(app_id: &str) -> Option<PathBuf> {
-    let root = std::env::var_os("LILYCO_WEBVIEW_HOME")
+fn app_data_root() -> Option<PathBuf> {
+    std::env::var_os("LILYCO_WEBVIEW_HOME")
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("LOCALAPPDATA")
                 .or_else(|| std::env::var_os("HOME"))
                 .or_else(|| std::env::var_os("USERPROFILE"))
                 .map(|p| PathBuf::from(p).join(".lilyco-webview"))
-        })?;
-    let dir = root.join("profiles").join(app_id);
+        })
+}
+
+fn profile_dir(app_id: &str) -> Option<PathBuf> {
+    let dir = app_data_root()?.join("profiles").join(app_id);
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir)
 }
 
+fn update_cache_dir(app_id: &str) -> Option<PathBuf> {
+    let dir = app_data_root()?.join("update-cache").join(app_id);
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+fn handle_cli_flags(app_id: &str) -> Option<Result<(), Box<dyn std::error::Error>>> {
+    let arg = std::env::args().nth(1)?;
+    match arg.as_str() {
+        "--version" | "-V" => {
+            println!("lilyco42-app {}", env!("CARGO_PKG_VERSION"));
+            Some(Ok(()))
+        }
+        "--check-update" => match updater::check_latest(update_cache_dir(app_id)) {
+            Ok(Some(notice)) => {
+                println!(
+                    "update-available v{} {}",
+                    notice.version, notice.download_url
+                );
+                Some(Ok(()))
+            }
+            Ok(None) => {
+                println!("up-to-date v{}", env!("CARGO_PKG_VERSION"));
+                Some(Ok(()))
+            }
+            Err(err) => Some(Err(Box::new(err))),
+        },
+        _ => None,
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let m = Manifest::parse(EMBEDDED_MANIFEST)?;
+    if let Some(result) = handle_cli_flags(&m.id) {
+        return result;
+    }
+
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
-    let proxy = event_loop.create_proxy();
+    let nav_proxy = event_loop.create_proxy();
+    let update_proxy = event_loop.create_proxy();
+    let cache_dir = update_cache_dir(&m.id);
+    std::thread::spawn(move || {
+        if let Ok(Some(notice)) = updater::check_latest(cache_dir) {
+            let _ = update_proxy.send_event(UserEvent::UpdateAvailable(notice));
+        }
+    });
 
     let mut wb = WindowBuilder::new()
         .with_title(&m.name)
@@ -117,7 +167,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .with_new_window_req_handler(move |url, _| {
             if popup_policy.allows_navigation(&url) {
-                let _ = proxy.send_event(UserEvent::Navigate(url));
+                let _ = nav_proxy.send_event(UserEvent::Navigate(url));
             } else if allows_external_checkout(&url) {
                 open_in_system_browser(&url);
             }
@@ -133,11 +183,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(target_os = "linux"))]
     let webview = builder.build(&window)?;
 
+    let base_title = m.name.clone();
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
         match event {
             Event::UserEvent(UserEvent::Navigate(url)) => {
                 let _ = webview.load_url(&url);
+            }
+            Event::UserEvent(UserEvent::UpdateAvailable(notice)) => {
+                window.set_title(&format!("{base_title} · 新版本 v{} 可用", notice.version));
             }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,

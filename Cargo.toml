@@ -1,11 +1,12 @@
 [package]
 name = "lilyco42-app"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 license = "MIT"
 description = "Official lightweight native desktop client for lilyco42.top, powered by lilyco-webview"
 
 [dependencies]
+lilyco-update = { git = "https://github.com/Lyco-team/lilyco.git", rev = "8a417d5" }
 lilyco-webview-core = { git = "https://github.com/Lyco-team/lilyco-webview.git", rev = "2f7f3cd" }
 png = "0.17"
 tao = "0.37"
