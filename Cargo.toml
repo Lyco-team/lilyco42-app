@@ -1,6 +1,6 @@
 [package]
 name = "lilyco42-app"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Official lightweight native desktop client for lilyco42.top, powered by lilyco-webview"
