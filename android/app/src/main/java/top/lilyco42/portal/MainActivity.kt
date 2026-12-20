@@ -70,10 +70,20 @@ class MainActivity : ComponentActivity() {
     view.webChromeClient = createChromeClient()
   }
 
+  private fun openExternalCheckout(url: String) {
+    runCatching {
+      startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+    }
+  }
+
   private fun createWebViewClient(): WebViewClient = object : WebViewClient() {
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
       val target = request.url?.toString() ?: return true
-      return !OriginPolicy.allows(target)
+      if (OriginPolicy.allows(target)) return false
+      if (OriginPolicy.allowsExternalCheckout(target)) {
+        openExternalCheckout(target)
+      }
+      return true
     }
 
     override fun onReceivedError(
@@ -98,6 +108,8 @@ class MainActivity : ComponentActivity() {
       val href = view.hitTestResult.extra
       if (OriginPolicy.allows(href)) {
         view.loadUrl(href!!)
+      } else if (OriginPolicy.allowsExternalCheckout(href)) {
+        openExternalCheckout(href!!)
       }
       return false
     }

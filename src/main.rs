@@ -3,19 +3,57 @@
 use lilyco_webview_core::Manifest;
 use std::io::Cursor;
 use std::path::PathBuf;
+use std::process::Command;
 use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
     window::{Icon, WindowBuilder},
 };
+use url::Url;
 use wry::{WebContext, WebViewBuilder};
 
 const EMBEDDED_MANIFEST: &str = include_str!("../app.toml");
 const EMBEDDED_ICON_PNG: &[u8] = include_bytes!("../assets/lilyco-icon.png");
+const EXTERNAL_CHECKOUT_HOSTS: &[&str] = &[
+    "openapi.alipay.com",
+    "excashier.alipay.com",
+    "mclient.alipay.com",
+    "afdian.com",
+    "www.afdian.com",
+    "afdian.net",
+    "www.afdian.net",
+    "checkout.stripe.com",
+];
 
 enum UserEvent {
     Navigate(String),
+}
+
+fn allows_external_checkout(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw) else {
+        return false;
+    };
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    EXTERNAL_CHECKOUT_HOSTS
+        .iter()
+        .any(|allowed| host.eq_ignore_ascii_case(allowed))
+}
+
+fn open_in_system_browser(url: &str) {
+    #[cfg(target_os = "linux")]
+    let _ = Command::new("xdg-open").arg(url).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn();
 }
 
 fn load_window_icon() -> Option<Icon> {
@@ -68,10 +106,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut web_context = WebContext::new(profile_dir(&m.id));
     let builder = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_url(&m.entry)
-        .with_navigation_handler(move |url| nav_policy.allows_navigation(&url))
+        .with_navigation_handler(move |url| {
+            if nav_policy.allows_navigation(&url) {
+                return true;
+            }
+            if allows_external_checkout(&url) {
+                open_in_system_browser(&url);
+            }
+            false
+        })
         .with_new_window_req_handler(move |url, _| {
             if popup_policy.allows_navigation(&url) {
                 let _ = proxy.send_event(UserEvent::Navigate(url));
+            } else if allows_external_checkout(&url) {
+                open_in_system_browser(&url);
             }
             wry::NewWindowResponse::Deny
         });
@@ -117,6 +165,25 @@ mod tests {
         assert!(m.allows_navigation("https://2fa.lilyco42.top/"));
         assert!(!m.allows_navigation("https://evil.example.com/"));
         assert!(!m.allows_navigation("http://lilyco42.top/"));
+    }
+
+    #[test]
+    fn external_checkout_allows_only_trusted_https_gateways() {
+        assert!(allows_external_checkout(
+            "https://openapi.alipay.com/gateway.do?charset=utf-8"
+        ));
+        assert!(allows_external_checkout("https://afdian.com/order/create"));
+        assert!(allows_external_checkout(
+            "https://checkout.stripe.com/c/pay/cs_123"
+        ));
+        assert!(!allows_external_checkout("http://openapi.alipay.com/"));
+        assert!(!allows_external_checkout(
+            "https://openapi.alipay.com.evil.com/"
+        ));
+        assert!(!allows_external_checkout(
+            "https://user@openapi.alipay.com/"
+        ));
+        assert!(!allows_external_checkout("javascript:alert(1)"));
     }
 
     #[test]

@@ -1098,11 +1098,12 @@ dependencies = [
 
 [[package]]
 name = "lilyco42-app"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "lilyco-webview-core",
  "png",
  "tao",
+ "url",
  "wry",
 ]
 

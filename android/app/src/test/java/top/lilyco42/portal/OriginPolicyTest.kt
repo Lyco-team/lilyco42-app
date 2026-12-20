@@ -21,4 +21,16 @@ class OriginPolicyTest {
     assertFalse(OriginPolicy.allows(""))
     assertFalse(OriginPolicy.allows(null))
   }
+
+  @Test
+  fun allowsOnlyTrustedExternalCheckoutGateways() {
+    assertTrue(OriginPolicy.allowsExternalCheckout("https://openapi.alipay.com/gateway.do?charset=utf-8"))
+    assertTrue(OriginPolicy.allowsExternalCheckout("https://afdian.com/order/create"))
+    assertTrue(OriginPolicy.allowsExternalCheckout("https://checkout.stripe.com/c/pay/cs_123"))
+
+    assertFalse(OriginPolicy.allowsExternalCheckout("http://openapi.alipay.com/"))
+    assertFalse(OriginPolicy.allowsExternalCheckout("https://openapi.alipay.com.evil.com/"))
+    assertFalse(OriginPolicy.allowsExternalCheckout("https://user@openapi.alipay.com/"))
+    assertFalse(OriginPolicy.allowsExternalCheckout("javascript:alert(1)"))
+  }
 }
