@@ -1,0 +1,11 @@
+id = "top.lilyco42.portal"
+name = "Lilyco"
+entry = "https://lilyco42.top/"
+allowed_origins = [
+  "https://moji.lilyco42.top",
+  "https://music.lilyco42.top",
+  "https://cutout.lilyco42.top",
+  "https://2fa.lilyco42.top",
+]
+width = 1280
+height = 840
