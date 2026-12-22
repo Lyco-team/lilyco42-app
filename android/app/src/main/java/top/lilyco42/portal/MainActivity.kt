@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Message
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -21,6 +22,7 @@ import androidx.core.view.WindowInsetsCompat
 
 class MainActivity : ComponentActivity() {
   private lateinit var webView: WebView
+  private lateinit var magpieEngine: MagpieEngine
   private var pendingUpload: ValueCallback<Array<Uri>>? = null
 
   private val filePicker = registerForActivityResult(
@@ -34,6 +36,8 @@ class MainActivity : ComponentActivity() {
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    magpieEngine = MagpieEngine(applicationContext)
+    Thread { magpieEngine.ensureRunning() }.start()
     webView = WebView(this)
     applyInsets(webView)
     configureWebView(webView)
@@ -68,6 +72,56 @@ class MainActivity : ComponentActivity() {
     }
     view.webViewClient = createWebViewClient()
     view.webChromeClient = createChromeClient()
+    view.addJavascriptInterface(AndroidNativeBridge(), "LilycoAndroidBridge")
+  }
+
+  private inner class AndroidNativeBridge {
+    @JavascriptInterface
+    fun getMagpieStatusJson(): String = magpieEngine.statusJson()
+
+    @JavascriptInterface
+    fun syncMagpieJson(payloadJson: String): String = magpieEngine.syncProviderJson(payloadJson)
+
+    @JavascriptInterface
+    fun openMagpie(): Boolean {
+      val ok = magpieEngine.ensureRunning()
+      if (ok) {
+        runOnUiThread { webView.loadUrl(MagpieEngine.WEB_URL) }
+      }
+      return ok
+    }
+
+    @JavascriptInterface
+    fun version(): String = "0.5.0"
+  }
+
+  private fun injectLilycoNativeShim(view: WebView, url: String?) {
+    if (url.isNullOrBlank() || !OriginPolicy.allows(url) || OriginPolicy.allowsLocalMagpie(url)) return
+    val js = """
+      (function(){
+        if (window.LilycoNative || !window.LilycoAndroidBridge) return;
+        window.LilycoNative = Object.freeze({
+          version: window.LilycoAndroidBridge.version(),
+          getMagpieStatus: function() {
+            return Promise.resolve(JSON.parse(window.LilycoAndroidBridge.getMagpieStatusJson()));
+          },
+          syncMagpie: function(cfg) {
+            var res = JSON.parse(window.LilycoAndroidBridge.syncMagpieJson(JSON.stringify(cfg || {})));
+            if (!res.ok) return Promise.reject(new Error(res.error || "sync failed"));
+            return Promise.resolve(res);
+          },
+          openMagpie: function() {
+            var ok = window.LilycoAndroidBridge.openMagpie();
+            return ok
+              ? Promise.resolve({ ok: true, web_url: "${MagpieEngine.WEB_URL}", external: false })
+              : Promise.reject(new Error("embedded magpie binary not available"));
+          },
+          listAgents: function() { return Promise.resolve([]); },
+          switchAgent: function() { return Promise.reject(new Error("agent switching is desktop-only")); }
+        });
+      })();
+    """.trimIndent()
+    view.evaluateJavascript(js, null)
   }
 
   private fun openExternalCheckout(url: String) {
@@ -84,6 +138,11 @@ class MainActivity : ComponentActivity() {
         openExternalCheckout(target)
       }
       return true
+    }
+
+    override fun onPageFinished(view: WebView, url: String?) {
+      super.onPageFinished(view, url)
+      injectLilycoNativeShim(view, url)
     }
 
     override fun onReceivedError(
@@ -142,6 +201,7 @@ class MainActivity : ComponentActivity() {
   }
 
   override fun onDestroy() {
+    magpieEngine.stop()
     pendingUpload?.onReceiveValue(null)
     pendingUpload = null
     webView.destroy()

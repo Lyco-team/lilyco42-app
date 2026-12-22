@@ -9,6 +9,7 @@
     android:label="Lilyco"
     android:supportsRtl="true"
     android:theme="@style/Theme.Lilyco"
+    android:networkSecurityConfig="@xml/network_security_config"
     android:usesCleartextTraffic="false">
     <activity
       android:name=".MainActivity"

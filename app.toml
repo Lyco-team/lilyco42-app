@@ -6,6 +6,7 @@ allowed_origins = [
   "https://music.lilyco42.top",
   "https://cutout.lilyco42.top",
   "https://2fa.lilyco42.top",
+  "https://ag.lilyco42.top",
 ]
 width = 1280
 height = 840
