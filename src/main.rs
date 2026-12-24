@@ -417,6 +417,7 @@ mod tests {
         assert!(m.allows_navigation("https://moji.lilyco42.top/"));
         assert!(m.allows_navigation("https://music.lilyco42.top/"));
         assert!(m.allows_navigation("https://cutout.lilyco42.top/"));
+        assert!(m.allows_navigation("https://draw.lilyco42.top/"));
         assert!(m.allows_navigation("https://2fa.lilyco42.top/"));
         assert!(m.allows_navigation("https://ag.lilyco42.top/"));
         assert!(!m.allows_navigation("https://evil.example.com/"));

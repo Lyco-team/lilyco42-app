@@ -41,6 +41,8 @@ class MagpieEngine(private val context: Context) {
       "claude-opus-5-5",
       "claude-opus-5-5-medium",
       "claude-opus-5-5-high",
+      "gemini-nano-banana-3",
+      "gemini-3-pro-image",
       "gemini-3.1-flash-image",
     )
 

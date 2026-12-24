@@ -4,6 +4,7 @@ entry = "https://lilyco42.top/"
 allowed_origins = [
   "https://moji.lilyco42.top",
   "https://music.lilyco42.top",
+  "https://draw.lilyco42.top",
   "https://cutout.lilyco42.top",
   "https://2fa.lilyco42.top",
   "https://ag.lilyco42.top",

@@ -1,6 +1,7 @@
 package top.lilyco42.portal
 
 import android.annotation.SuppressLint
+import android.app.AlertDialog
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -14,23 +15,30 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowInsetsCompat
 
 class MainActivity : ComponentActivity() {
   private lateinit var webView: WebView
+  private lateinit var shell: MobileShell
   private lateinit var magpieEngine: MagpieEngine
   private var pendingUpload: ValueCallback<Array<Uri>>? = null
+  private var lastBackPressedMs: Long = 0L
 
   private val filePicker = registerForActivityResult(
-    ActivityResultContracts.StartActivityForResult()
+    ActivityResultContracts.StartActivityForResult(),
   ) { result ->
     val callback = pendingUpload ?: return@registerForActivityResult
     pendingUpload = null
-    val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+    val data = result.data
+    val uris = if (result.resultCode == RESULT_OK && data?.clipData != null) {
+      val clip = data.clipData!!
+      Array(clip.itemCount) { i -> clip.getItemAt(i).uri }
+    } else {
+      WebChromeClient.FileChooserParams.parseResult(result.resultCode, data)
+    }
     callback.onReceiveValue(uris)
   }
 
@@ -38,41 +46,77 @@ class MainActivity : ComponentActivity() {
     super.onCreate(savedInstanceState)
     magpieEngine = MagpieEngine(applicationContext)
     Thread { magpieEngine.ensureRunning() }.start()
+
     webView = WebView(this)
-    applyInsets(webView)
     configureWebView(webView)
-    setContentView(webView)
+    shell = MobileShell(this, webView) { idx, targetUrl ->
+      if (idx == shell.currentTabIndex() && webView.url?.startsWith(targetUrl) == true) {
+        webView.evaluateJavascript("window.scrollTo({top:0,behavior:'smooth'})", null)
+      } else {
+        webView.loadUrl(targetUrl)
+      }
+    }
+    setContentView(shell.root)
     registerBackHandler()
-    webView.loadUrl(OriginPolicy.ENTRY_URL)
+
+    val startUrl = intent?.dataString?.takeIf { OriginPolicy.allows(it) } ?: OriginPolicy.ENTRY_URL
+    shell.setActiveTab(OriginPolicy.resolveTabIndex(startUrl))
+    webView.loadUrl(startUrl)
+
+    UpdateChecker.checkAsync(APP_VERSION) { info ->
+      runOnUiThread { showUpdateDialog(info) }
+    }
   }
 
-  private fun applyInsets(view: WebView) {
-    ViewCompat.setOnApplyWindowInsetsListener(view) { target, insets ->
-      val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-      target.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-      insets
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    val url = intent.dataString
+    if (OriginPolicy.allows(url)) {
+      shell.setActiveTab(OriginPolicy.resolveTabIndex(url))
+      webView.loadUrl(url!!)
     }
+  }
+
+  override fun onPause() {
+    super.onPause()
+    CookieManager.getInstance().flush()
   }
 
   @SuppressLint("SetJavaScriptEnabled")
   private fun configureWebView(view: WebView) {
     CookieManager.getInstance().apply {
       setAcceptCookie(true)
-      setAcceptThirdPartyCookies(view, false)
+      setAcceptThirdPartyCookies(view, true)
     }
     view.settings.apply {
       javaScriptEnabled = true
       domStorageEnabled = true
       databaseEnabled = true
+      mediaPlaybackRequiresUserGesture = false
       setSupportZoom(false)
       builtInZoomControls = false
       displayZoomControls = false
       setSupportMultipleWindows(true)
       mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
     }
+    view.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+      DownloadHelper.enqueueHttpDownload(this, url, userAgent, contentDisposition, mimeType)
+    }
     view.webViewClient = createWebViewClient()
     view.webChromeClient = createChromeClient()
     view.addJavascriptInterface(AndroidNativeBridge(), "LilycoAndroidBridge")
+  }
+
+  private fun showUpdateDialog(info: UpdateChecker.UpdateInfo) {
+    if (isFinishing || isDestroyed) return
+    AlertDialog.Builder(this)
+      .setTitle("发现新版本 v${info.version}")
+      .setMessage("Lilyco 客户端已有新版本，点击即可下载最新 Android APK 安装包。")
+      .setPositiveButton("立即下载") { _, _ ->
+        openExternalUrl(info.downloadUrl)
+      }
+      .setNegativeButton("稍后", null)
+      .show()
   }
 
   private inner class AndroidNativeBridge {
@@ -86,13 +130,34 @@ class MainActivity : ComponentActivity() {
     fun openMagpie(): Boolean {
       val ok = magpieEngine.ensureRunning()
       if (ok) {
-        runOnUiThread { webView.loadUrl(MagpieEngine.WEB_URL) }
+        runOnUiThread {
+          shell.setActiveTab(4)
+          webView.loadUrl(MagpieEngine.WEB_URL)
+        }
       }
       return ok
     }
 
     @JavascriptInterface
-    fun version(): String = "0.5.0"
+    fun saveDataUrl(dataUrl: String, fileName: String?): Boolean {
+      var saved = false
+      runOnUiThread {
+        saved = DownloadHelper.saveDataUrlImage(this@MainActivity, dataUrl, fileName)
+      }
+      return saved
+    }
+
+    @JavascriptInterface
+    fun navigateTab(index: Int) {
+      val url = OriginPolicy.TAB_URLS.getOrNull(index) ?: return
+      runOnUiThread {
+        shell.setActiveTab(index)
+        webView.loadUrl(url)
+      }
+    }
+
+    @JavascriptInterface
+    fun version(): String = APP_VERSION
   }
 
   private fun injectLilycoNativeShim(view: WebView, url: String?) {
@@ -102,6 +167,7 @@ class MainActivity : ComponentActivity() {
         if (window.LilycoNative || !window.LilycoAndroidBridge) return;
         window.LilycoNative = Object.freeze({
           version: window.LilycoAndroidBridge.version(),
+          platform: "android",
           getMagpieStatus: function() {
             return Promise.resolve(JSON.parse(window.LilycoAndroidBridge.getMagpieStatusJson()));
           },
@@ -116,6 +182,13 @@ class MainActivity : ComponentActivity() {
               ? Promise.resolve({ ok: true, web_url: "${MagpieEngine.WEB_URL}", external: false })
               : Promise.reject(new Error("embedded magpie binary not available"));
           },
+          saveImage: function(dataUrl, fileName) {
+            window.LilycoAndroidBridge.saveDataUrl(String(dataUrl || ""), String(fileName || ""));
+            return Promise.resolve({ ok: true });
+          },
+          navigateTab: function(idx) {
+            window.LilycoAndroidBridge.navigateTab(Number(idx || 0));
+          },
           listAgents: function() { return Promise.resolve([]); },
           switchAgent: function() { return Promise.reject(new Error("agent switching is desktop-only")); }
         });
@@ -124,9 +197,11 @@ class MainActivity : ComponentActivity() {
     view.evaluateJavascript(js, null)
   }
 
-  private fun openExternalCheckout(url: String) {
+  private fun openExternalUrl(url: String) {
     runCatching {
       startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+    }.onFailure {
+      Toast.makeText(this, "未找到可打开该链接的应用", Toast.LENGTH_SHORT).show()
     }
   }
 
@@ -135,14 +210,26 @@ class MainActivity : ComponentActivity() {
       val target = request.url?.toString() ?: return true
       if (OriginPolicy.allows(target)) return false
       if (OriginPolicy.allowsExternalCheckout(target)) {
-        openExternalCheckout(target)
+        openExternalUrl(target)
       }
       return true
     }
 
+    override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
+      super.doUpdateVisitedHistory(view, url, isReload)
+      if (!url.isNullOrBlank() && OriginPolicy.allows(url)) {
+        shell.setActiveTab(OriginPolicy.resolveTabIndex(url))
+      }
+    }
+
     override fun onPageFinished(view: WebView, url: String?) {
       super.onPageFinished(view, url)
+      shell.setProgress(100)
+      if (!url.isNullOrBlank() && OriginPolicy.allows(url)) {
+        shell.setActiveTab(OriginPolicy.resolveTabIndex(url))
+      }
       injectLilycoNativeShim(view, url)
+      CookieManager.getInstance().flush()
     }
 
     override fun onReceivedError(
@@ -151,6 +238,7 @@ class MainActivity : ComponentActivity() {
       error: WebResourceError,
     ) {
       if (!request.isForMainFrame) return
+      shell.setProgress(100)
       val target = request.url?.toString().takeIf { OriginPolicy.allows(it) } ?: OriginPolicy.ENTRY_URL
       val detail = error.description?.toString().orEmpty()
       view.loadDataWithBaseURL(OriginPolicy.ENTRY_URL, ErrorFallback.render(target, detail), "text/html", "utf-8", null)
@@ -158,6 +246,10 @@ class MainActivity : ComponentActivity() {
   }
 
   private fun createChromeClient(): WebChromeClient = object : WebChromeClient() {
+    override fun onProgressChanged(view: WebView, newProgress: Int) {
+      shell.setProgress(newProgress)
+    }
+
     override fun onCreateWindow(
       view: WebView,
       isDialog: Boolean,
@@ -166,9 +258,10 @@ class MainActivity : ComponentActivity() {
     ): Boolean {
       val href = view.hitTestResult.extra
       if (OriginPolicy.allows(href)) {
+        shell.setActiveTab(OriginPolicy.resolveTabIndex(href))
         view.loadUrl(href!!)
       } else if (OriginPolicy.allowsExternalCheckout(href)) {
-        openExternalCheckout(href!!)
+        openExternalUrl(href!!)
       }
       return false
     }
@@ -180,10 +273,22 @@ class MainActivity : ComponentActivity() {
     ): Boolean {
       pendingUpload?.onReceiveValue(null)
       pendingUpload = filePathCallback
-      val intent = runCatching { fileChooserParams.createIntent() }
-        .getOrElse { Intent(Intent.ACTION_GET_CONTENT).setType("*/*") }
+      val acceptTypes = fileChooserParams.acceptTypes.filter { it.isNotBlank() }
+      val wantsImage = acceptTypes.any { it.startsWith("image/") }
+      val intent = if (wantsImage) {
+        Intent(Intent.ACTION_GET_CONTENT).apply {
+          addCategory(Intent.CATEGORY_OPENABLE)
+          type = "image/*"
+          if (fileChooserParams.mode == FileChooserParams.MODE_OPEN_MULTIPLE) {
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+          }
+        }
+      } else {
+        runCatching { fileChooserParams.createIntent() }
+          .getOrElse { Intent(Intent.ACTION_GET_CONTENT).setType("*/*") }
+      }
       return runCatching {
-        filePicker.launch(intent)
+        filePicker.launch(Intent.createChooser(intent, "选择图片或文件"))
         true
       }.getOrElse {
         pendingUpload = null
@@ -195,7 +300,17 @@ class MainActivity : ComponentActivity() {
   private fun registerBackHandler() {
     onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
       override fun handleOnBackPressed() {
-        if (webView.canGoBack()) webView.goBack() else finish()
+        if (webView.canGoBack()) {
+          webView.goBack()
+          return
+        }
+        val now = System.currentTimeMillis()
+        if (now - lastBackPressedMs < 1800L) {
+          finish()
+        } else {
+          lastBackPressedMs = now
+          Toast.makeText(this@MainActivity, "再按一次返回退出 Lilyco", Toast.LENGTH_SHORT).show()
+        }
       }
     })
   }
@@ -206,5 +321,9 @@ class MainActivity : ComponentActivity() {
     pendingUpload = null
     webView.destroy()
     super.onDestroy()
+  }
+
+  companion object {
+    const val APP_VERSION = "0.5.0"
   }
 }
