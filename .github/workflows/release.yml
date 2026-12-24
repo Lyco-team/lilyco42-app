@@ -32,6 +32,8 @@ jobs:
             bin: lilyco42-app
     runs-on: ${{ matrix.os }}
     steps:
+      - if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
@@ -166,6 +168,8 @@ jobs:
   android:
     runs-on: ubuntu-24.04
     steps:
+      - if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
