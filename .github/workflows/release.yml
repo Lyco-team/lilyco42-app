@@ -32,7 +32,18 @@ jobs:
             bin: lilyco42-app
     runs-on: ${{ matrix.os }}
     steps:
+      - if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Lyco-team/magpie
+          path: third_party/magpie
+          fetch-depth: 1
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache-dependency-path: third_party/magpie/go.sum
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -48,6 +59,22 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo test --locked
       - run: cargo build --release --locked
+      - name: Build bundled forked Magpie engine (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd third_party/magpie && CGO_ENABLED=0 go build -tags "nogui grpcnotrace" -trimpath -ldflags="-s -w -X main.version=lilyco-fork" -o ../../target/release/magpie .)
+          chmod +x target/release/magpie
+      - name: Build bundled forked Magpie engine (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Push-Location third_party/magpie
+          $env:CGO_ENABLED = "0"
+          go build -tags "nogui grpcnotrace" -trimpath -ldflags="-s -w -X main.version=lilyco-fork" -o ../../target/release/magpie.exe .
+          Pop-Location
 
       - name: Package Linux AppImage and tar.gz
         if: runner.os == 'Linux'
@@ -57,6 +84,7 @@ jobs:
           VER="${{ steps.meta.outputs.version }}"
           mkdir -p dist AppDir/usr/bin
           cp target/release/lilyco42-app AppDir/usr/bin/lilyco42-app
+          cp target/release/magpie AppDir/usr/bin/magpie
           cp packaging/linux/lilyco42-app.desktop AppDir/lilyco42-app.desktop
           cp assets/lilyco-icon.png AppDir/lilyco42-app.png
           cat > AppDir/AppRun <<'EOF'
@@ -64,7 +92,7 @@ jobs:
           HERE="$(dirname "$(readlink -f "$0")")"
           exec "$HERE/usr/bin/lilyco42-app" "$@"
           EOF
-          chmod +x AppDir/AppRun AppDir/usr/bin/lilyco42-app
+          chmod +x AppDir/AppRun AppDir/usr/bin/lilyco42-app AppDir/usr/bin/magpie
 
           curl -fsSL -o appimagetool.AppImage \
             https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
@@ -74,7 +102,7 @@ jobs:
           chmod +x "dist/lilyco42-app-${VER}-linux-x86_64.AppImage"
           test -s "dist/lilyco42-app-${VER}-linux-x86_64.AppImage"
 
-          tar -czf "dist/lilyco42-app-${VER}-linux-x86_64.tar.gz" -C target/release lilyco42-app
+          tar -czf "dist/lilyco42-app-${VER}-linux-x86_64.tar.gz" -C target/release lilyco42-app magpie
           (cd dist && sha256sum "lilyco42-app-${VER}-linux-x86_64.AppImage" > "lilyco42-app-${VER}-linux-x86_64.AppImage.sha256")
           (cd dist && sha256sum "lilyco42-app-${VER}-linux-x86_64.tar.gz" > "lilyco42-app-${VER}-linux-x86_64.tar.gz.sha256")
 
@@ -95,7 +123,7 @@ jobs:
           if (-not (Test-Path $msi)) { throw "MSI build failed" }
 
           $zip = "dist/lilyco42-app-$ver-windows-x86_64.zip"
-          Compress-Archive -Path "target/release/lilyco42-app.exe" -DestinationPath $zip -Force
+          Compress-Archive -Path "target/release/lilyco42-app.exe","target/release/magpie.exe" -DestinationPath $zip -Force
 
           foreach ($f in @($msi, $zip)) {
             $name = Split-Path -Leaf $f
@@ -111,7 +139,8 @@ jobs:
           VER="${{ steps.meta.outputs.version }}"
           mkdir -p dist dmg-root/Lilyco.app/Contents/MacOS dmg-root/Lilyco.app/Contents/Resources
           cp target/release/lilyco42-app dmg-root/Lilyco.app/Contents/MacOS/lilyco42-app
-          chmod +x dmg-root/Lilyco.app/Contents/MacOS/lilyco42-app
+          cp target/release/magpie dmg-root/Lilyco.app/Contents/MacOS/magpie
+          chmod +x dmg-root/Lilyco.app/Contents/MacOS/lilyco42-app dmg-root/Lilyco.app/Contents/MacOS/magpie
           sed "s/__VERSION__/${VER}/g" packaging/macos/Info.plist > dmg-root/Lilyco.app/Contents/Info.plist
 
           mkdir -p AppIcon.iconset
@@ -127,7 +156,7 @@ jobs:
           hdiutil create -volname "Lilyco" -srcfolder dmg-root -ov -format UDZO "$DMG"
           test -s "$DMG"
 
-          tar -czf "dist/lilyco42-app-${VER}-macos-arm64.tar.gz" -C target/release lilyco42-app
+          tar -czf "dist/lilyco42-app-${VER}-macos-arm64.tar.gz" -C target/release lilyco42-app magpie
           (cd dist && shasum -a 256 "lilyco42-app-${VER}-macos-arm64.dmg" > "lilyco42-app-${VER}-macos-arm64.dmg.sha256")
           (cd dist && shasum -a 256 "lilyco42-app-${VER}-macos-arm64.tar.gz" > "lilyco42-app-${VER}-macos-arm64.tar.gz.sha256")
 
@@ -139,7 +168,24 @@ jobs:
   android:
     runs-on: ubuntu-24.04
     steps:
+      - if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Lyco-team/magpie
+          path: third_party/magpie
+          fetch-depth: 1
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache-dependency-path: third_party/magpie/go.sum
+      - name: Build embedded Android arm64 Magpie engine (libmagpie.so)
+        run: |
+          set -euo pipefail
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          (cd third_party/magpie && CGO_ENABLED=0 GOOS=android GOARCH=arm64 go build -tags "nogui grpcnotrace" -trimpath -ldflags="-s -w -X main.version=lilyco-fork-android" -o ../../android/app/src/main/jniLibs/arm64-v8a/libmagpie.so .)
+          ls -lh android/app/src/main/jniLibs/arm64-v8a/libmagpie.so
       - uses: actions/setup-java@v4
         with:
           distribution: temurin

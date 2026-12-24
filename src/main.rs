@@ -1,8 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod magpie;
 mod updater;
 
 use lilyco_webview_core::Manifest;
+use serde::Deserialize;
+use serde_json::{json, Value};
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::process::Command;
@@ -28,9 +31,59 @@ const EXTERNAL_CHECKOUT_HOSTS: &[&str] = &[
     "checkout.stripe.com",
 ];
 
+const BRIDGE_INIT_SCRIPT: &str = r#"(function(){
+  var origin = window.location.origin || "";
+  if (origin !== "https://lilyco42.top" && !origin.endsWith(".lilyco42.top")) return;
+  if (window.LilycoNative) return;
+  var pending = Object.create(null);
+  var seq = 0;
+  window.__lilycoNativeResolve = function(id, ok, data) {
+    var cb = pending[id];
+    if (!cb) return;
+    delete pending[id];
+    if (ok) cb.resolve(data); else cb.reject(new Error(String(data || "native error")));
+  };
+  function call(action, payload) {
+    return new Promise(function(resolve, reject) {
+      var id = "req_" + (++seq);
+      pending[id] = { resolve: resolve, reject: reject };
+      window.ipc.postMessage(JSON.stringify({ id: id, action: action, payload: payload || null }));
+    });
+  }
+  window.LilycoNative = Object.freeze({
+    version: "0.5.0",
+    getMagpieStatus: function() { return call("magpie_status", null); },
+    syncMagpie: function(cfg) { return call("magpie_sync", cfg); },
+    openMagpie: function(opts) { return call("magpie_open", opts || null); },
+    listAgents: function() { return call("magpie_list_agents", null); },
+    switchAgent: function(cfg) { return call("magpie_switch_agent", cfg); }
+  });
+})();"#;
+
 enum UserEvent {
     Navigate(String),
     UpdateAvailable(updater::UpdateNotice),
+    BridgeReply(String),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IpcMessage {
+    id: String,
+    action: String,
+    #[serde(default)]
+    payload: Value,
+}
+
+fn allows_local_magpie(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw) else {
+        return false;
+    };
+    if parsed.scheme() != "http" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    matches!(parsed.host_str(), Some("127.0.0.1" | "localhost"))
+        && parsed.port_or_known_default() == Some(3425)
 }
 
 fn allows_external_checkout(raw: &str) -> bool {
@@ -102,6 +155,96 @@ fn update_cache_dir(app_id: &str) -> Option<PathBuf> {
     Some(dir)
 }
 
+fn format_bridge_callback(id: &str, ok: bool, data: &Value) -> Option<String> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    let id_json = serde_json::to_string(id).ok()?;
+    let data_json = serde_json::to_string(data).ok()?;
+    let ok_lit = if ok { "true" } else { "false" };
+    Some(format!(
+        "window.__lilycoNativeResolve && window.__lilycoNativeResolve({id_json}, {ok_lit}, {data_json});"
+    ))
+}
+
+struct IpcOutcome {
+    reply_js: String,
+    navigate_to: Option<String>,
+}
+
+fn dispatch_ipc(raw: &str, data_root: Option<&std::path::Path>) -> Option<IpcOutcome> {
+    let msg: IpcMessage = serde_json::from_str(raw).ok()?;
+    let mut navigate_to = None;
+    let (ok, val) = match msg.action.as_str() {
+        "magpie_status" => {
+            let st = magpie::inspect_status(data_root);
+            (true, serde_json::to_value(st).unwrap_or_else(|_| json!({})))
+        }
+        "magpie_sync" => match serde_json::from_value::<magpie::SyncRequest>(msg.payload) {
+            Ok(req) => match magpie::sync_provider(&req, data_root, true) {
+                Ok(res) => (
+                    true,
+                    serde_json::to_value(res).unwrap_or_else(|_| json!({})),
+                ),
+                Err(err) => (false, Value::String(err.to_string())),
+            },
+            Err(err) => (false, Value::String(format!("invalid payload: {err}"))),
+        },
+        "magpie_open" => {
+            let external = msg
+                .payload
+                .get("external")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            match magpie::ensure_magpie_running(data_root) {
+                Ok(true) => {
+                    if external {
+                        open_in_system_browser(magpie::MAGPIE_WEB_URL);
+                    } else {
+                        navigate_to = Some(magpie::MAGPIE_WEB_URL.to_string());
+                    }
+                    (
+                        true,
+                        json!({ "ok": true, "web_url": magpie::MAGPIE_WEB_URL, "external": external }),
+                    )
+                }
+                Ok(false) => (
+                    false,
+                    Value::String("magpie binary not found on this machine".into()),
+                ),
+                Err(err) => (false, Value::String(err.to_string())),
+            }
+        }
+        "magpie_list_agents" => match magpie::list_agents(data_root) {
+            Ok(agents) => (
+                true,
+                serde_json::to_value(agents).unwrap_or_else(|_| json!([])),
+            ),
+            Err(err) => (false, Value::String(err.to_string())),
+        },
+        "magpie_switch_agent" => {
+            match serde_json::from_value::<magpie::SwitchAgentRequest>(msg.payload) {
+                Ok(req) => match magpie::switch_agent(data_root, &req) {
+                    Ok(out) => (true, json!({ "ok": true, "output": out })),
+                    Err(err) => (false, Value::String(err.to_string())),
+                },
+                Err(err) => (false, Value::String(format!("invalid payload: {err}"))),
+            }
+        }
+        _ => (false, Value::String("unsupported action".into())),
+    };
+    let reply_js = format_bridge_callback(&msg.id, ok, &val)?;
+    Some(IpcOutcome {
+        reply_js,
+        navigate_to,
+    })
+}
+
 fn handle_cli_flags(app_id: &str) -> Option<Result<(), Box<dyn std::error::Error>>> {
     let arg = std::env::args().nth(1)?;
     match arg.as_str() {
@@ -123,6 +266,40 @@ fn handle_cli_flags(app_id: &str) -> Option<Result<(), Box<dyn std::error::Error
             }
             Err(err) => Some(Err(Box::new(err))),
         },
+        "--magpie-status" => {
+            let root = app_data_root();
+            let status = magpie::inspect_status(root.as_deref());
+            match serde_json::to_string_pretty(&status) {
+                Ok(out) => {
+                    println!("{out}");
+                    Some(Ok(()))
+                }
+                Err(err) => Some(Err(Box::new(err))),
+            }
+        }
+        "--sync-magpie" => {
+            let api_key = std::env::args()
+                .nth(2)
+                .or_else(|| std::env::var("LILYCO_API_KEY").ok())
+                .unwrap_or_default();
+            let req = magpie::SyncRequest {
+                api_key,
+                base_url: std::env::var("LILYCO_BASE_URL").ok(),
+                provider_id: None,
+                models: None,
+            };
+            let root = app_data_root();
+            match magpie::sync_provider(&req, root.as_deref(), true) {
+                Ok(res) => match serde_json::to_string_pretty(&res) {
+                    Ok(out) => {
+                        println!("{out}");
+                        Some(Ok(()))
+                    }
+                    Err(err) => Some(Err(Box::new(err))),
+                },
+                Err(err) => Some(Err(Box::new(err))),
+            }
+        }
         _ => None,
     }
 }
@@ -136,11 +313,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let nav_proxy = event_loop.create_proxy();
     let update_proxy = event_loop.create_proxy();
+    let ipc_proxy = event_loop.create_proxy();
     let cache_dir = update_cache_dir(&m.id);
     std::thread::spawn(move || {
         if let Ok(Some(notice)) = updater::check_latest(cache_dir) {
             let _ = update_proxy.send_event(UserEvent::UpdateAvailable(notice));
         }
+    });
+    let warmup_root = app_data_root();
+    std::thread::spawn(move || {
+        let _ = magpie::ensure_magpie_running(warmup_root.as_deref());
     });
 
     let mut wb = WindowBuilder::new()
@@ -153,11 +335,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let nav_policy = m.clone();
     let popup_policy = m.clone();
+    let ipc_policy = m.clone();
+    let ipc_root = app_data_root();
+    let ipc_nav_proxy = event_loop.create_proxy();
     let mut web_context = WebContext::new(profile_dir(&m.id));
     let builder = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_url(&m.entry)
+        .with_initialization_script(BRIDGE_INIT_SCRIPT)
+        .with_ipc_handler(move |req| {
+            let origin = req.uri().to_string();
+            if !ipc_policy.allows_navigation(&origin) {
+                return;
+            }
+            if let Some(outcome) = dispatch_ipc(req.body(), ipc_root.as_deref()) {
+                let _ = ipc_proxy.send_event(UserEvent::BridgeReply(outcome.reply_js));
+                if let Some(target) = outcome.navigate_to {
+                    let _ = ipc_nav_proxy.send_event(UserEvent::Navigate(target));
+                }
+            }
+        })
         .with_navigation_handler(move |url| {
-            if nav_policy.allows_navigation(&url) {
+            if nav_policy.allows_navigation(&url) || allows_local_magpie(&url) {
                 return true;
             }
             if allows_external_checkout(&url) {
@@ -166,7 +364,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             false
         })
         .with_new_window_req_handler(move |url, _| {
-            if popup_policy.allows_navigation(&url) {
+            if popup_policy.allows_navigation(&url) || allows_local_magpie(&url) {
                 let _ = nav_proxy.send_event(UserEvent::Navigate(url));
             } else if allows_external_checkout(&url) {
                 open_in_system_browser(&url);
@@ -193,6 +391,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Event::UserEvent(UserEvent::UpdateAvailable(notice)) => {
                 window.set_title(&format!("{base_title} · 新版本 v{} 可用", notice.version));
             }
+            Event::UserEvent(UserEvent::BridgeReply(js)) => {
+                let _ = webview.evaluate_script(&js);
+            }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
@@ -216,7 +417,9 @@ mod tests {
         assert!(m.allows_navigation("https://moji.lilyco42.top/"));
         assert!(m.allows_navigation("https://music.lilyco42.top/"));
         assert!(m.allows_navigation("https://cutout.lilyco42.top/"));
+        assert!(m.allows_navigation("https://draw.lilyco42.top/"));
         assert!(m.allows_navigation("https://2fa.lilyco42.top/"));
+        assert!(m.allows_navigation("https://ag.lilyco42.top/"));
         assert!(!m.allows_navigation("https://evil.example.com/"));
         assert!(!m.allows_navigation("http://lilyco42.top/"));
     }
@@ -243,5 +446,43 @@ mod tests {
     #[test]
     fn embedded_icon_decodes_cleanly() {
         assert!(load_window_icon().is_some());
+    }
+
+    #[test]
+    fn bridge_callback_rejects_injection_ids() {
+        assert!(format_bridge_callback("req_1", true, &json!({"ok": true})).is_some());
+        assert!(format_bridge_callback("req_1;alert(1)", true, &json!({})).is_none());
+        assert!(format_bridge_callback("", true, &json!({})).is_none());
+    }
+
+    #[test]
+    fn ipc_status_returns_valid_callback() {
+        let out = dispatch_ipc(r#"{"id":"req_1","action":"magpie_status"}"#, None)
+            .expect("status callback");
+        assert!(out.reply_js.contains("__lilycoNativeResolve"));
+        assert!(out.reply_js.contains("\"magpie_supported\":true"));
+        assert!(out.navigate_to.is_none());
+    }
+
+    #[test]
+    fn allows_local_magpie_only_on_loopback_3425() {
+        assert!(allows_local_magpie("http://127.0.0.1:3425/"));
+        assert!(allows_local_magpie("http://127.0.0.1:3425/agents"));
+        assert!(allows_local_magpie("http://localhost:3425/"));
+        assert!(!allows_local_magpie("http://127.0.0.1:8080/"));
+        assert!(!allows_local_magpie("http://192.168.1.1:3425/"));
+        assert!(!allows_local_magpie("https://127.0.0.1:3425/"));
+        assert!(!allows_local_magpie("http://user@127.0.0.1:3425/"));
+    }
+
+    #[test]
+    fn ipc_switch_agent_rejects_malicious_names() {
+        let out = dispatch_ipc(
+            r#"{"id":"req_2","action":"magpie_switch_agent","payload":{"agent":"claude;rm","model":"lilyco42/gemini-4-neon"}}"#,
+            None,
+        )
+        .expect("error callback");
+        assert!(out.reply_js.contains("false"));
+        assert!(out.reply_js.contains("invalid agent name"));
     }
 }
