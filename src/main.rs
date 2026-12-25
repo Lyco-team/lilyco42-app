@@ -65,10 +65,17 @@ const BRIDGE_INIT_SCRIPT: &str = r#"(function(){
     getLyricsStatus: function() { return call("lyrics_status", null); }
   });
   if (origin === "https://music.lilyco42.top" && !window.lxmnNative) {
+    var lyricOpenFlag = false;
     window.lxmnNative = {
       lyric: {
-        open: function(payload) { return call("lyrics_open", payload || null).then(function(){ return true; }); },
-        close: function() { return call("lyrics_close", null).then(function(){ return true; }); },
+        open: function(payload) {
+          lyricOpenFlag = true;
+          return call("lyrics_open", payload || null).then(function(){ return true; });
+        },
+        close: function() {
+          lyricOpenFlag = false;
+          return call("lyrics_close", null).then(function(){ return true; });
+        },
         isOpen: function() { return call("lyrics_status", null).then(function(s){ return !!(s && s.open); }); },
         isLocked: function() { return call("lyrics_status", null).then(function(s){ return !!(s && s.locked); }); },
         setLock: function(locked) { return call("lyrics_set_lock", { locked: !!locked }).then(function(){ return !!locked; }); },
@@ -78,6 +85,23 @@ const BRIDGE_INIT_SCRIPT: &str = r#"(function(){
         }
       }
     };
+    // Live <audio> clock fallback so lyrics always track real playback position smoothly
+    // even if the web app throttles or pauses its own lyric update interval.
+    window.setInterval(function() {
+      if (!lyricOpenFlag) return;
+      var a = document.querySelector("audio");
+      if (!a || !Number.isFinite(a.currentTime)) return;
+      try {
+        window.ipc.postMessage(JSON.stringify({
+          type: "media_state",
+          payload: {
+            currentTime: a.currentTime,
+            duration: Number.isFinite(a.duration) ? a.duration : 0,
+            playing: !a.paused
+          }
+        }));
+      } catch (e) {}
+    }, 250);
   }
 })();"#;
 
@@ -559,7 +583,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Event::UserEvent(UserEvent::OverlayCmd(cmd)) => match cmd {
                 lyrics_overlay::OverlayCommand::Ready => {
                     if let Some(ov) = overlay.as_ref() {
+                        ov.sync_ui_flags();
                         ov.push_state(&latest_media);
+                    }
+                }
+                lyrics_overlay::OverlayCommand::TogglePin => {
+                    if let Some(ov) = overlay.as_mut() {
+                        ov.toggle_pin();
                     }
                 }
                 lyrics_overlay::OverlayCommand::Drag => {

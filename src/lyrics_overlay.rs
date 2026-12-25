@@ -1,10 +1,18 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use tao::{
     dpi::LogicalSize,
     event_loop::{EventLoopProxy, EventLoopWindowTarget},
     window::{Window, WindowBuilder, WindowId},
 };
 use wry::{WebView, WebViewBuilder};
+
+fn null_to_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 /// Cross-platform playback & synced lyrics snapshot.
 /// Accepts BOTH the new `media-bridge.ts` schema (`title`, `artist`, `position_ms`, `line`)
@@ -13,14 +21,19 @@ use wry::{WebView, WebViewBuilder};
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct MediaStatePayload {
-    #[serde(alias = "name")]
+    #[serde(alias = "name", deserialize_with = "null_to_default")]
     pub title: String,
-    #[serde(alias = "singer")]
+    #[serde(alias = "singer", deserialize_with = "null_to_default")]
     pub artist: String,
+    #[serde(deserialize_with = "null_to_default")]
     pub album: String,
+    #[serde(deserialize_with = "null_to_default")]
     pub cover: String,
+    #[serde(deserialize_with = "null_to_default")]
     pub playing: bool,
+    #[serde(deserialize_with = "null_to_default")]
     pub position_ms: u64,
+    #[serde(deserialize_with = "null_to_default")]
     pub duration_ms: u64,
     /// Seconds (from legacy `lxmnNative.lyric.update`)
     #[serde(rename = "currentTime", skip_serializing)]
@@ -28,17 +41,20 @@ pub struct MediaStatePayload {
     /// Seconds (from legacy `lxmnNative.lyric.update`)
     #[serde(rename = "duration", skip_serializing)]
     pub duration_sec: Option<f64>,
+    #[serde(deserialize_with = "null_to_default")]
     pub line: String,
+    #[serde(deserialize_with = "null_to_default")]
     pub next_line: String,
+    #[serde(deserialize_with = "null_to_default")]
     pub translation: String,
     /// Raw LRC text (from legacy `lxmnNative.lyric.open/update`)
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing, deserialize_with = "null_to_default")]
     pub lyric: String,
     /// Raw translated LRC text
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing, deserialize_with = "null_to_default")]
     pub tlyric: String,
     /// Raw romaji LRC text
-    #[serde(skip_serializing)]
+    #[serde(skip_serializing, deserialize_with = "null_to_default")]
     pub romalrc: String,
 }
 
@@ -182,20 +198,33 @@ impl MediaStatePayload {
         self
     }
 
-    /// Merge incoming partial update (e.g., tick with only `currentTime` or `playing`)
-    /// onto previous full payload so track metadata & raw LRC stay intact across ticks.
+    /// Merge incoming partial update (e.g., audio clock tick with only `currentTime`
+    /// and `playing`) onto previous full payload so track metadata & raw LRC stay intact
+    /// for the same song while clearing stale lyrics when switching to a new track.
     pub fn merged_with_prev(mut self, prev_raw: &MediaStatePayload) -> Self {
+        let same_track =
+            self.title.is_empty() || prev_raw.title.is_empty() || self.title == prev_raw.title;
         if self.title.is_empty() {
             self.title = prev_raw.title.clone();
         }
-        if self.artist.is_empty() {
+        if self.artist.is_empty() && same_track {
             self.artist = prev_raw.artist.clone();
         }
-        if self.lyric.is_empty() && self.line.is_empty() {
-            self.lyric = prev_raw.lyric.clone();
+        if same_track {
+            if self.lyric.is_empty() && self.line.is_empty() {
+                self.lyric = prev_raw.lyric.clone();
+            }
+            if self.tlyric.is_empty() && self.translation.is_empty() {
+                self.tlyric = prev_raw.tlyric.clone();
+            }
         }
-        if self.tlyric.is_empty() && self.translation.is_empty() {
-            self.tlyric = prev_raw.tlyric.clone();
+        if self.position_ms == 0 && self.current_time_sec.is_none() && same_track {
+            self.position_ms = prev_raw.position_ms;
+            self.current_time_sec = prev_raw.current_time_sec;
+        }
+        if self.duration_ms == 0 && self.duration_sec.is_none() && same_track {
+            self.duration_ms = prev_raw.duration_ms;
+            self.duration_sec = prev_raw.duration_sec;
         }
         self
     }
@@ -206,6 +235,7 @@ impl MediaStatePayload {
 pub enum OverlayCommand {
     Ready,
     Drag,
+    TogglePin,
     Lock,
     Close,
     Control { action: String },
@@ -222,6 +252,13 @@ pub fn format_overlay_lock_js(locked: bool) -> String {
     format!(
         "window.__lycoSetLocked && window.__lycoSetLocked({});",
         if locked { "true" } else { "false" }
+    )
+}
+
+pub fn format_overlay_pin_js(pinned: bool) -> String {
+    format!(
+        "window.__lycoSetPinned && window.__lycoSetPinned({});",
+        if pinned { "true" } else { "false" }
     )
 }
 
@@ -315,6 +352,7 @@ pub const OVERLAY_HTML: &str = r##"<!doctype html>
     font-size: 12px; line-height: 1; padding: 5px 8px; cursor: pointer;
   }
   #bar button:hover { background: rgba(56, 189, 248, 0.45); }
+  #bar button.active { background: rgba(56, 189, 248, 0.55); color: #ffffff; }
 </style>
 </head>
 <body>
@@ -323,6 +361,7 @@ pub const OVERLAY_HTML: &str = r##"<!doctype html>
     <button type="button" data-ctrl="prev" title="上一首">⏮</button>
     <button type="button" id="playBtn" data-ctrl="toggle" title="播放/暂停">⏯</button>
     <button type="button" data-ctrl="next" title="下一首">⏭</button>
+    <button type="button" id="pinBtn" class="active" title="窗口置顶开/关">📌</button>
     <button type="button" id="lockBtn" title="锁定鼠标穿透（在音乐栏再点「词」解锁）">🔒</button>
     <button type="button" id="closeBtn" title="关闭桌面歌词">✕</button>
   </div>
@@ -335,6 +374,7 @@ pub const OVERLAY_HTML: &str = r##"<!doctype html>
   var lineEl = document.getElementById("line");
   var subEl = document.getElementById("sub");
   var playBtn = document.getElementById("playBtn");
+  var pinBtn = document.getElementById("pinBtn");
   function send(obj) {
     try { window.ipc && window.ipc.postMessage(JSON.stringify(obj)); } catch (e) {}
   }
@@ -348,6 +388,10 @@ pub const OVERLAY_HTML: &str = r##"<!doctype html>
       e.stopPropagation();
       send({ cmd: "control", action: btn.getAttribute("data-ctrl") });
     });
+  });
+  pinBtn.addEventListener("click", function(e) {
+    e.stopPropagation();
+    send({ cmd: "toggle_pin" });
   });
   document.getElementById("lockBtn").addEventListener("click", function(e) {
     e.stopPropagation();
@@ -364,12 +408,18 @@ pub const OVERLAY_HTML: &str = r##"<!doctype html>
       || (s.next_line && s.next_line.trim())
       || (s.artist && s.artist.trim())
       || "";
+    if (s.title && !s.line && !s.next_line) {
+      secondary = (s.artist ? s.artist + " · " : "") + "点击左下角封面进入播放页加载歌词";
+    }
     lineEl.textContent = primary;
     subEl.textContent = secondary;
     playBtn.textContent = s.playing ? "⏸" : "▶";
   };
   window.__lycoSetLocked = function(locked) {
     hud.classList.toggle("locked", !!locked);
+  };
+  window.__lycoSetPinned = function(pinned) {
+    pinBtn.classList.toggle("active", !!pinned);
   };
   send({ cmd: "ready" });
 })();
@@ -381,6 +431,7 @@ pub struct LyricsOverlay {
     window: Window,
     webview: WebView,
     locked: bool,
+    pinned: bool,
 }
 
 impl LyricsOverlay {
@@ -398,6 +449,7 @@ impl LyricsOverlay {
             .with_always_on_top(true)
             .with_resizable(true)
             .build(target)?;
+        window.set_always_on_top(true);
 
         let builder = WebViewBuilder::new()
             .with_transparent(true)
@@ -421,6 +473,7 @@ impl LyricsOverlay {
             window,
             webview,
             locked: false,
+            pinned: true,
         };
         overlay.push_state(initial);
         Ok(overlay)
@@ -432,6 +485,23 @@ impl LyricsOverlay {
 
     pub fn is_locked(&self) -> bool {
         self.locked
+    }
+
+    pub fn toggle_pin(&mut self) {
+        self.pinned = !self.pinned;
+        self.window.set_always_on_top(self.pinned);
+        let _ = self
+            .webview
+            .evaluate_script(&format_overlay_pin_js(self.pinned));
+    }
+
+    pub fn sync_ui_flags(&self) {
+        let _ = self
+            .webview
+            .evaluate_script(&format_overlay_pin_js(self.pinned));
+        let _ = self
+            .webview
+            .evaluate_script(&format_overlay_lock_js(self.locked));
     }
 
     pub fn set_locked(&mut self, locked: bool) {
@@ -471,7 +541,7 @@ mod tests {
             "playing": true
         }"#;
         let parsed: MediaStatePayload = serde_json::from_str(raw).expect("parse legacy payload");
-        let state = parsed.sanitized();
+        let state = parsed.clone().sanitized();
         assert_eq!(state.title, "心似烟火");
         assert_eq!(state.artist, "陈壹千");
         assert_eq!(state.position_ms, 187_400);
@@ -479,6 +549,16 @@ mod tests {
         assert_eq!(state.line, "黑夜里像烟火");
         assert_eq!(state.next_line, "下一句歌词");
         assert_eq!(state.translation, "Like fireworks in the night");
+
+        // Partial audio clock tick (with null fields) must advance lyrics cleanly
+        let tick: MediaStatePayload = serde_json::from_str(
+            r#"{"name":null,"lyric":null,"tlyric":null,"currentTime":191.2,"playing":true}"#,
+        )
+        .expect("null-tolerant tick");
+        let merged = tick.merged_with_prev(&parsed);
+        let updated = merged.sanitized();
+        assert_eq!(updated.title, "心似烟火");
+        assert_eq!(updated.line, "下一句歌词");
     }
 
     #[test]
