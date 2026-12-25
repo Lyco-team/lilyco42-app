@@ -262,25 +262,16 @@ class MainActivity : ComponentActivity() {
           listAgents: function() { return Promise.resolve([]); },
           switchAgent: function() { return Promise.reject(new Error("agent switching is desktop-only")); }
         });
-        if (window.location.origin === "https://music.lilyco42.top" && !window.lxmnNative) {
-          window.lxmnNative = {
-            lyric: {
-              open: function() { return Promise.resolve(Boolean(window.LilycoAndroidBridge.toggleFloatingLyrics())); },
-              close: function() {
-                if (window.LilycoAndroidBridge.isFloatingLyricsVisible()) {
-                  window.LilycoAndroidBridge.toggleFloatingLyrics();
-                }
-                return Promise.resolve(true);
-              },
-              isOpen: function() { return Promise.resolve(Boolean(window.LilycoAndroidBridge.isFloatingLyricsVisible())); },
-              isLocked: function() { return Promise.resolve(false); },
-              setLock: function() { return Promise.resolve(false); },
-              update: function(p) {
-                try { window.LilycoAndroidBridge.onMediaState(JSON.stringify(p || {})); } catch (e) {}
-                return Promise.resolve();
-              }
+        if (window.location.origin === "https://music.lilyco42.top" && !window.__lilycoAndroidMusicHooked) {
+          window.__lilycoAndroidMusicHooked = true;
+          document.addEventListener("click", function(ev) {
+            var btn = ev.target && ev.target.closest ? ev.target.closest("button") : null;
+            if (!btn) return;
+            var label = (btn.getAttribute("aria-label") || btn.getAttribute("title") || btn.textContent || "").trim();
+            if (label === "桌面歌词" || label === "歌词" || label === "词" || label === "Lyrics") {
+              try { window.LilycoAndroidBridge.toggleFloatingLyrics(); } catch (e) {}
             }
-          };
+          }, true);
         }
       })();
     """.trimIndent()
@@ -415,6 +406,6 @@ class MainActivity : ComponentActivity() {
   }
 
   companion object {
-    const val APP_VERSION = "0.5.1"
+    const val APP_VERSION = "0.5.2"
   }
 }

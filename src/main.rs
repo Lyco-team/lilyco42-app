@@ -2,6 +2,8 @@
 
 mod lyrics_overlay;
 mod magpie;
+mod system_media;
+mod tray;
 mod updater;
 
 use lilyco_webview_core::Manifest;
@@ -52,7 +54,7 @@ const BRIDGE_INIT_SCRIPT: &str = r#"(function(){
     });
   }
   window.LilycoNative = Object.freeze({
-    version: "0.5.1",
+    version: "0.5.2",
     getMagpieStatus: function() { return call("magpie_status", null); },
     syncMagpie: function(cfg) { return call("magpie_sync", cfg); },
     openMagpie: function(opts) { return call("magpie_open", opts || null); },
@@ -64,43 +66,69 @@ const BRIDGE_INIT_SCRIPT: &str = r#"(function(){
     setLyricsLock: function(locked) { return call("lyrics_set_lock", { locked: !!locked }); },
     getLyricsStatus: function() { return call("lyrics_status", null); }
   });
-  if (origin === "https://music.lilyco42.top" && !window.lxmnNative) {
-    var lyricOpenFlag = false;
-    window.lxmnNative = {
-      lyric: {
-        open: function(payload) {
-          lyricOpenFlag = true;
-          return call("lyrics_open", payload || null).then(function(){ return true; });
-        },
-        close: function() {
-          lyricOpenFlag = false;
-          return call("lyrics_close", null).then(function(){ return true; });
-        },
-        isOpen: function() { return call("lyrics_status", null).then(function(s){ return !!(s && s.open); }); },
-        isLocked: function() { return call("lyrics_status", null).then(function(s){ return !!(s && s.locked); }); },
-        setLock: function(locked) { return call("lyrics_set_lock", { locked: !!locked }).then(function(){ return !!locked; }); },
-        update: function(payload) {
-          try { window.ipc.postMessage(JSON.stringify({ type: "media_state", payload: payload || {} })); } catch (e) {}
-          return Promise.resolve();
+  // IMPORTANT: Never define window.lxmnNative here! music.lilyco42.top treats
+  // Boolean(window.lxmnNative) as Electron and bypasses cross-origin <audio> fallback.
+  // Instead, observe music.lilyco42.top cleanly as a standard browser WebView and
+  // sync playback/lyrics via DOM + <audio> (or structured media-bridge.ts when present).
+  if (origin === "https://music.lilyco42.top") {
+    document.addEventListener("click", function(ev) {
+      var btn = ev.target && ev.target.closest ? ev.target.closest("button") : null;
+      if (!btn) return;
+      var label = (btn.getAttribute("aria-label") || btn.getAttribute("title") || btn.textContent || "").trim();
+      if (label === "桌面歌词" || label === "歌词" || label === "词" || label === "Lyrics") {
+        // Let music.lilyco42.top run its own toggleLyric() so it fetches lyrics automatically,
+        // while also toggling our native always-on-top desktop lyrics window.
+        call("lyrics_toggle", null).catch(function(){});
+      }
+    }, true);
+    var lastSent = "";
+    window.setInterval(function() {
+      // If upgraded media-bridge.ts is active, it already posts full structured media_state.
+      if (window.__LYCO_MEDIA_CONTROL__) return;
+      var a = document.querySelector("audio");
+      var footer = document.querySelector("footer.music-bar, footer");
+      var titleEl = footer ? footer.querySelector(".bar-info span.truncate, .bar-info div > div:first-child > span") : null;
+      var artistEl = footer ? footer.querySelector(".bar-info div > div:nth-child(2)") : null;
+      var title = titleEl ? (titleEl.textContent || "").trim() : "";
+      var artist = artistEl ? (artistEl.textContent || "").trim() : "";
+      if (title === "未在播放" || title === "Not playing") title = "";
+      if (artist === "点击歌曲开始播放") artist = "";
+      var activeLine = "";
+      var nextLine = "";
+      // Read active lyric line from either the PlayBar floating panel or full Player page
+      var panelLines = footer ? footer.querySelectorAll("div.absolute p") : [];
+      if (panelLines && panelLines.length) {
+        for (var i = 0; i < panelLines.length; i++) {
+          var cls = panelLines[i].className || "";
+          if (cls.indexOf("font-semibold") >= 0 || cls.indexOf("text-ncm-accent") >= 0) {
+            activeLine = (panelLines[i].textContent || "").trim();
+            if (panelLines[i + 1]) nextLine = (panelLines[i + 1].textContent || "").trim();
+            break;
+          }
         }
       }
-    };
-    // Live <audio> clock fallback so lyrics always track real playback position smoothly
-    // even if the web app throttles or pauses its own lyric update interval.
-    window.setInterval(function() {
-      if (!lyricOpenFlag) return;
-      var a = document.querySelector("audio");
-      if (!a || !Number.isFinite(a.currentTime)) return;
-      try {
-        window.ipc.postMessage(JSON.stringify({
-          type: "media_state",
-          payload: {
-            currentTime: a.currentTime,
-            duration: Number.isFinite(a.duration) ? a.duration : 0,
-            playing: !a.paused
-          }
-        }));
-      } catch (e) {}
+      if (!activeLine) {
+        var playerActive = document.querySelector(".track-page [data-lyric-active='true'], .track-page .text-white.font-semibold, .track-page .scale-105");
+        if (playerActive) {
+          activeLine = (playerActive.textContent || "").trim();
+          var sib = playerActive.nextElementSibling;
+          if (sib) nextLine = (sib.textContent || "").trim();
+        }
+      }
+      if (activeLine === "暂无歌词" || activeLine === "·") activeLine = "";
+      var payload = {
+        title: title,
+        artist: artist,
+        playing: a ? !a.paused : false,
+        currentTime: a && Number.isFinite(a.currentTime) ? a.currentTime : 0,
+        duration: a && Number.isFinite(a.duration) ? a.duration : 0,
+        line: activeLine,
+        next_line: nextLine
+      };
+      var sig = payload.title + "|" + payload.artist + "|" + payload.playing + "|" + payload.line + "|" + payload.next_line + "|" + Math.floor(payload.currentTime);
+      if (sig === lastSent) return;
+      lastSent = sig;
+      try { window.ipc.postMessage(JSON.stringify({ type: "media_state", payload: payload })); } catch (e) {}
     }, 250);
   }
 })();"#;
@@ -116,6 +144,8 @@ enum UserEvent {
         payload: Value,
     },
     OverlayCmd(lyrics_overlay::OverlayCommand),
+    TrayCmd(tray::TrayAction),
+    MediaControl(&'static str),
 }
 
 #[derive(Debug, Deserialize)]
@@ -473,6 +503,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let base_title = m.name.clone();
     let main_window_id = window.id();
     let overlay_proxy = event_loop.create_proxy();
+    let tray_proxy = event_loop.create_proxy();
+    let media_proxy = event_loop.create_proxy();
+    let _system_tray = tray::SystemTray::try_new(EMBEDDED_ICON_PNG, tray_proxy, UserEvent::TrayCmd);
+    let has_tray = _system_tray.is_some();
+    let mut system_media =
+        system_media::SystemMediaBridge::try_new(&window, media_proxy, UserEvent::MediaControl);
+    let mut main_visible = true;
     let mut overlay: Option<lyrics_overlay::LyricsOverlay> = None;
     let mut latest_media = lyrics_overlay::MediaStatePayload::default();
 
@@ -493,7 +530,59 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(ov) = overlay.as_ref() {
                     ov.push_state(&latest_media);
                 }
+                if let Some(sm) = system_media.as_mut() {
+                    sm.sync(&latest_media);
+                }
             }
+            Event::UserEvent(UserEvent::MediaControl(action)) => {
+                if let Some(js) = lyrics_overlay::format_media_control_js(action) {
+                    let _ = webview.evaluate_script(&js);
+                }
+            }
+            Event::UserEvent(UserEvent::TrayCmd(cmd)) => match cmd {
+                tray::TrayAction::ToggleWindow => {
+                    main_visible = !main_visible;
+                    window.set_visible(main_visible);
+                    if main_visible {
+                        window.set_focus();
+                    }
+                }
+                tray::TrayAction::ToggleLyrics => {
+                    if let Some(ov) = overlay.as_mut() {
+                        if ov.is_locked() {
+                            ov.set_locked(false);
+                        } else {
+                            overlay = None;
+                        }
+                    } else if let Ok(ov) = lyrics_overlay::LyricsOverlay::spawn(
+                        target,
+                        overlay_proxy.clone(),
+                        UserEvent::OverlayCmd,
+                        &latest_media,
+                    ) {
+                        overlay = Some(ov);
+                    }
+                }
+                tray::TrayAction::UnlockLyrics => {
+                    if let Some(ov) = overlay.as_mut() {
+                        ov.set_locked(false);
+                    }
+                }
+                tray::TrayAction::PlayPause => {
+                    if let Some(js) = lyrics_overlay::format_media_control_js("toggle") {
+                        let _ = webview.evaluate_script(&js);
+                    }
+                }
+                tray::TrayAction::NextTrack => {
+                    if let Some(js) = lyrics_overlay::format_media_control_js("next") {
+                        let _ = webview.evaluate_script(&js);
+                    }
+                }
+                tray::TrayAction::Quit => {
+                    overlay = None;
+                    *flow = ControlFlow::Exit;
+                }
+            },
             Event::UserEvent(UserEvent::LyricsAction {
                 id,
                 action,
@@ -617,8 +706,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..
             } => {
                 if window_id == main_window_id {
-                    overlay = None;
-                    *flow = ControlFlow::Exit;
+                    if has_tray && (latest_media.playing || overlay.is_some()) {
+                        main_visible = false;
+                        window.set_visible(false);
+                    } else {
+                        overlay = None;
+                        *flow = ControlFlow::Exit;
+                    }
                 } else if overlay.as_ref().is_some_and(|o| o.id() == window_id) {
                     overlay = None;
                 }

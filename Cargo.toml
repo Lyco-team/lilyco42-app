@@ -1,6 +1,6 @@
 [package]
 name = "lilyco42-app"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2021"
 license = "MIT"
 description = "Official lightweight native desktop client for lilyco42.top, powered by lilyco-webview"
@@ -8,10 +8,14 @@ description = "Official lightweight native desktop client for lilyco42.top, powe
 [dependencies]
 lilyco-update = { git = "https://github.com/Lyco-team/lilyco.git", rev = "8a417d5" }
 lilyco-webview-core = { git = "https://github.com/Lyco-team/lilyco-webview.git", rev = "2f7f3cd" }
+muda = "0.17"
 png = "0.17"
+raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+souvlaki = "0.8"
 tao = "0.37"
+tray-icon = "0.21"
 url = "2"
 wry = "0.57"
 
