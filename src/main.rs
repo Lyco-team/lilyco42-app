@@ -218,7 +218,7 @@ fn parse_media_state_envelope(raw: &str) -> Option<lyrics_overlay::MediaStatePay
     if env.kind != "media_state" {
         return None;
     }
-    Some(env.payload.sanitized())
+    Some(env.payload)
 }
 
 fn is_lyrics_action(action: &str) -> bool {
@@ -464,8 +464,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Event::UserEvent(UserEvent::BridgeReply(js)) => {
                 let _ = webview.evaluate_script(&js);
             }
-            Event::UserEvent(UserEvent::MediaState(media)) => {
-                latest_media = media;
+            Event::UserEvent(UserEvent::MediaState(raw_media)) => {
+                latest_media = raw_media.merged_with_prev(&latest_media);
                 if let Some(ov) = overlay.as_ref() {
                     ov.push_state(&latest_media);
                 }
@@ -477,6 +477,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }) => {
                 let (ok, data) = match action.as_str() {
                     "lyrics_open" => {
+                        if let Ok(incoming) =
+                            serde_json::from_value::<lyrics_overlay::MediaStatePayload>(payload)
+                        {
+                            latest_media = incoming.merged_with_prev(&latest_media);
+                        }
                         if overlay.is_none() {
                             match lyrics_overlay::LyricsOverlay::spawn(
                                 target,
@@ -496,6 +501,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     return;
                                 }
                             }
+                        } else if let Some(ov) = overlay.as_ref() {
+                            ov.push_state(&latest_media);
                         }
                         (
                             true,
@@ -550,6 +557,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             Event::UserEvent(UserEvent::OverlayCmd(cmd)) => match cmd {
+                lyrics_overlay::OverlayCommand::Ready => {
+                    if let Some(ov) = overlay.as_ref() {
+                        ov.push_state(&latest_media);
+                    }
+                }
                 lyrics_overlay::OverlayCommand::Drag => {
                     if let Some(ov) = overlay.as_ref() {
                         ov.drag();

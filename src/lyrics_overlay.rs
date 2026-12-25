@@ -6,25 +6,164 @@ use tao::{
 };
 use wry::{WebView, WebViewBuilder};
 
-/// Cross-platform playback & synced lyrics snapshot (aligned with `lilyco-overlay::LyricHud`
-/// and `lyco_music/apps/desktop/src/lib/media-bridge.ts`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+/// Cross-platform playback & synced lyrics snapshot.
+/// Accepts BOTH the new `media-bridge.ts` schema (`title`, `artist`, `position_ms`, `line`)
+/// AND the existing live `music.lilyco42.top` `lxmnNative.lyric` schema
+/// (`name`, `singer`, `currentTime`, `duration`, `lyric`, `tlyric`, `romalrc`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct MediaStatePayload {
+    #[serde(alias = "name")]
     pub title: String,
+    #[serde(alias = "singer")]
     pub artist: String,
     pub album: String,
     pub cover: String,
     pub playing: bool,
     pub position_ms: u64,
     pub duration_ms: u64,
+    /// Seconds (from legacy `lxmnNative.lyric.update`)
+    #[serde(rename = "currentTime", skip_serializing)]
+    pub current_time_sec: Option<f64>,
+    /// Seconds (from legacy `lxmnNative.lyric.update`)
+    #[serde(rename = "duration", skip_serializing)]
+    pub duration_sec: Option<f64>,
     pub line: String,
     pub next_line: String,
     pub translation: String,
+    /// Raw LRC text (from legacy `lxmnNative.lyric.open/update`)
+    #[serde(skip_serializing)]
+    pub lyric: String,
+    /// Raw translated LRC text
+    #[serde(skip_serializing)]
+    pub tlyric: String,
+    /// Raw romaji LRC text
+    #[serde(skip_serializing)]
+    pub romalrc: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct LrcEntry {
+    time_ms: u64,
+    text: String,
+}
+
+/// Parses standard LRC lines (`[mm:ss.xx]text` or `[mm:ss.xxx]text`, supporting multiple
+/// timestamps per line) into a time-sorted list.
+fn parse_lrc(raw: &str) -> Vec<LrcEntry> {
+    let mut entries = Vec::new();
+    for raw_line in raw.lines() {
+        let mut rest = raw_line.trim();
+        let mut times = Vec::new();
+        while rest.starts_with('[') {
+            let Some(close) = rest.find(']') else {
+                break;
+            };
+            let tag = &rest[1..close];
+            if let Some(ms) = parse_lrc_timestamp(tag) {
+                times.push(ms);
+                rest = &rest[close + 1..];
+            } else {
+                break;
+            }
+        }
+        let text = rest.trim();
+        if times.is_empty() || text.is_empty() {
+            continue;
+        }
+        for time_ms in times {
+            entries.push(LrcEntry {
+                time_ms,
+                text: text.to_string(),
+            });
+        }
+    }
+    entries.sort_by_key(|e| e.time_ms);
+    entries
+}
+
+fn parse_lrc_timestamp(tag: &str) -> Option<u64> {
+    let (min_str, sec_part) = tag.split_once(':')?;
+    let mins: u64 = min_str.trim().parse().ok()?;
+    let (sec_str, frac_str) = match sec_part.split_once('.') {
+        Some((s, f)) => (s, Some(f)),
+        None => match sec_part.split_once(':') {
+            Some((s, f)) => (s, Some(f)),
+            None => (sec_part, None),
+        },
+    };
+    let secs: u64 = sec_str.trim().parse().ok()?;
+    let frac_ms: u64 = match frac_str {
+        None => 0,
+        Some(f) => {
+            let digits: String = f.chars().take_while(|c| c.is_ascii_digit()).collect();
+            match digits.len() {
+                0 => 0,
+                1 => digits.parse::<u64>().ok()? * 100,
+                2 => digits.parse::<u64>().ok()? * 10,
+                _ => digits[..3].parse::<u64>().ok()?,
+            }
+        }
+    };
+    Some(mins * 60_000 + secs * 1_000 + frac_ms)
+}
+
+fn find_active_index(entries: &[LrcEntry], pos_ms: u64) -> Option<usize> {
+    if entries.is_empty() {
+        return None;
+    }
+    let idx = entries.partition_point(|e| e.time_ms <= pos_ms);
+    if idx == 0 {
+        None
+    } else {
+        Some(idx - 1)
+    }
+}
+
+fn lookup_translation(entries: &[LrcEntry], target_ms: u64) -> Option<String> {
+    if entries.is_empty() {
+        return None;
+    }
+    entries
+        .iter()
+        .min_by_key(|e| e.time_ms.abs_diff(target_ms))
+        .filter(|e| e.time_ms.abs_diff(target_ms) <= 600)
+        .map(|e| e.text.clone())
 }
 
 impl MediaStatePayload {
     pub fn sanitized(mut self) -> Self {
+        if self.position_ms == 0 {
+            if let Some(sec) = self.current_time_sec {
+                if sec.is_finite() && sec > 0.0 {
+                    self.position_ms = (sec * 1000.0).round() as u64;
+                }
+            }
+        }
+        if self.duration_ms == 0 {
+            if let Some(sec) = self.duration_sec {
+                if sec.is_finite() && sec > 0.0 {
+                    self.duration_ms = (sec * 1000.0).round() as u64;
+                }
+            }
+        }
+        if self.line.trim().is_empty() && !self.lyric.trim().is_empty() {
+            let main_lines = parse_lrc(&self.lyric);
+            if let Some(idx) = find_active_index(&main_lines, self.position_ms) {
+                self.line = main_lines[idx].text.clone();
+                if let Some(next) = main_lines.get(idx + 1) {
+                    self.next_line = next.text.clone();
+                }
+                if self.translation.trim().is_empty() && !self.tlyric.trim().is_empty() {
+                    let trans = parse_lrc(&self.tlyric);
+                    if let Some(t) = lookup_translation(&trans, main_lines[idx].time_ms) {
+                        self.translation = t;
+                    }
+                }
+            } else if let Some(first) = main_lines.first() {
+                self.next_line = first.text.clone();
+            }
+        }
         fn clamp(s: &mut String, max_chars: usize) {
             if s.chars().count() > max_chars {
                 *s = s.chars().take(max_chars).collect();
@@ -37,36 +176,35 @@ impl MediaStatePayload {
         clamp(&mut self.line, 240);
         clamp(&mut self.next_line, 240);
         clamp(&mut self.translation, 240);
+        self.lyric.clear();
+        self.tlyric.clear();
+        self.romalrc.clear();
         self
     }
 
-    pub fn display_primary(&self) -> &str {
-        if !self.line.trim().is_empty() {
-            self.line.trim()
-        } else if !self.title.trim().is_empty() {
-            self.title.trim()
-        } else {
-            "Lilyco 桌面歌词 · 等待播放"
+    /// Merge incoming partial update (e.g., tick with only `currentTime` or `playing`)
+    /// onto previous full payload so track metadata & raw LRC stay intact across ticks.
+    pub fn merged_with_prev(mut self, prev_raw: &MediaStatePayload) -> Self {
+        if self.title.is_empty() {
+            self.title = prev_raw.title.clone();
         }
-    }
-
-    pub fn display_secondary(&self) -> String {
-        if !self.translation.trim().is_empty() {
-            return self.translation.trim().to_string();
+        if self.artist.is_empty() {
+            self.artist = prev_raw.artist.clone();
         }
-        if !self.next_line.trim().is_empty() {
-            return self.next_line.trim().to_string();
+        if self.lyric.is_empty() && self.line.is_empty() {
+            self.lyric = prev_raw.lyric.clone();
         }
-        if !self.artist.trim().is_empty() {
-            return self.artist.trim().to_string();
+        if self.tlyric.is_empty() && self.translation.is_empty() {
+            self.tlyric = prev_raw.tlyric.clone();
         }
-        String::new()
+        self
     }
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum OverlayCommand {
+    Ready,
     Drag,
     Lock,
     Close,
@@ -88,12 +226,28 @@ pub fn format_overlay_lock_js(locked: bool) -> String {
 }
 
 pub fn format_media_control_js(action: &str) -> Option<String> {
-    let method = match action {
-        "play" | "pause" | "toggle" | "next" | "prev" => action,
+    let (method, fallback_selector) = match action {
+        "play" => ("play", "button[aria-label='播放'],button[aria-label='Play']"),
+        "pause" => (
+            "pause",
+            "button[aria-label='暂停'],button[aria-label='Pause']",
+        ),
+        "toggle" => (
+            "toggle",
+            "button[aria-label='暂停'],button[aria-label='播放'],button[aria-label='Pause'],button[aria-label='Play']",
+        ),
+        "next" => (
+            "next",
+            "button[aria-label='下一首'],button[aria-label='Next']",
+        ),
+        "prev" => (
+            "prev",
+            "button[aria-label='上一首'],button[aria-label='Previous']",
+        ),
         _ => return None,
     };
     Some(format!(
-        "window.__LYCO_MEDIA_CONTROL__ && window.__LYCO_MEDIA_CONTROL__.{method} && window.__LYCO_MEDIA_CONTROL__.{method}();"
+        "(function(){{if(window.__LYCO_MEDIA_CONTROL__&&window.__LYCO_MEDIA_CONTROL__.{method}){{window.__LYCO_MEDIA_CONTROL__.{method}();return;}}var b=document.querySelector(\"{fallback_selector}\");if(b)b.click();}})();"
     ))
 }
 
@@ -217,6 +371,7 @@ pub const OVERLAY_HTML: &str = r##"<!doctype html>
   window.__lycoSetLocked = function(locked) {
     hud.classList.toggle("locked", !!locked);
   };
+  send({ cmd: "ready" });
 })();
 </script>
 </body>
@@ -305,6 +460,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parses_legacy_lxmn_lrc_payload_and_syncs_active_line() {
+        let raw = r#"{
+            "name": "心似烟火",
+            "singer": "陈壹千",
+            "lyric": "[00:01.00]第一句\n[03:05.50]黑夜里像烟火\n[03:10.00]下一句歌词",
+            "tlyric": "[03:05.50]Like fireworks in the night",
+            "currentTime": 187.4,
+            "duration": 271.0,
+            "playing": true
+        }"#;
+        let parsed: MediaStatePayload = serde_json::from_str(raw).expect("parse legacy payload");
+        let state = parsed.sanitized();
+        assert_eq!(state.title, "心似烟火");
+        assert_eq!(state.artist, "陈壹千");
+        assert_eq!(state.position_ms, 187_400);
+        assert_eq!(state.duration_ms, 271_000);
+        assert_eq!(state.line, "黑夜里像烟火");
+        assert_eq!(state.next_line, "下一句歌词");
+        assert_eq!(state.translation, "Like fireworks in the night");
+    }
+
+    #[test]
     fn sanitizes_and_formats_media_state_hud() {
         let state = MediaStatePayload {
             title: "Night Drive".into(),
@@ -317,10 +494,10 @@ mod tests {
             line: "A".repeat(400),
             next_line: "Next line".into(),
             translation: "翻译行".into(),
+            ..Default::default()
         }
         .sanitized();
         assert_eq!(state.line.chars().count(), 240);
-        assert_eq!(state.display_secondary(), "翻译行");
         let js = format_overlay_update_js(&state).expect("hud js");
         assert!(js.starts_with("window.__lycoSetHud && window.__lycoSetHud("));
         assert!(js.contains("Night Drive"));
