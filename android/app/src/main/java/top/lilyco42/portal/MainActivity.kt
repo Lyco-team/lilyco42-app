@@ -4,7 +4,9 @@ import android.annotation.SuppressLint
 import android.app.AlertDialog
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.os.Message
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
@@ -24,6 +26,7 @@ class MainActivity : ComponentActivity() {
   private lateinit var webView: WebView
   private lateinit var shell: MobileShell
   private lateinit var magpieEngine: MagpieEngine
+  private var lastMediaJson: String? = null
   private var pendingUpload: ValueCallback<Array<Uri>>? = null
   private var lastBackPressedMs: Long = 0L
 
@@ -65,6 +68,16 @@ class MainActivity : ComponentActivity() {
 
     UpdateChecker.checkAsync(APP_VERSION) { info ->
       runOnUiThread { showUpdateDialog(info) }
+    }
+
+    MediaPlaybackService.onControlListener = { action ->
+      MediaState.formatControlJs(action)?.let { js ->
+        runOnUiThread {
+          if (!isFinishing && !isDestroyed) {
+            webView.evaluateJavascript(js, null)
+          }
+        }
+      }
     }
   }
 
@@ -168,7 +181,47 @@ class MainActivity : ComponentActivity() {
     }
 
     @JavascriptInterface
+    fun onMediaState(payloadJson: String) {
+      val state = MediaState.parse(payloadJson) ?: return
+      lastMediaJson = payloadJson
+      if (state.title.isNotBlank()) {
+        MediaPlaybackService.pushUpdate(this@MainActivity, payloadJson, state.playing)
+      }
+      if (FloatingLyricsService.isShowing) {
+        FloatingLyricsService.update(this@MainActivity, payloadJson)
+      }
+    }
+
+    @JavascriptInterface
+    fun toggleFloatingLyrics(): Boolean {
+      if (FloatingLyricsService.isShowing) {
+        FloatingLyricsService.hide(this@MainActivity)
+        return false
+      }
+      if (!FloatingLyricsService.canDraw(this@MainActivity)) {
+        runOnUiThread { requestOverlayPermission() }
+        return false
+      }
+      FloatingLyricsService.show(this@MainActivity, lastMediaJson)
+      return true
+    }
+
+    @JavascriptInterface
+    fun isFloatingLyricsVisible(): Boolean = FloatingLyricsService.isShowing
+
+    @JavascriptInterface
     fun version(): String = APP_VERSION
+  }
+
+  private fun requestOverlayPermission() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
+      Toast.makeText(this, "请授予悬浮窗权限以开启系统桌面歌词", Toast.LENGTH_LONG).show()
+      val intent = Intent(
+        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+        Uri.parse("package:$packageName"),
+      )
+      runCatching { startActivity(intent) }
+    }
   }
 
   private fun injectLilycoNativeShim(view: WebView, url: String?) {
@@ -200,9 +253,35 @@ class MainActivity : ComponentActivity() {
           navigateTab: function(idx) {
             window.LilycoAndroidBridge.navigateTab(Number(idx || 0));
           },
+          toggleFloatingLyrics: function() {
+            return Promise.resolve(Boolean(window.LilycoAndroidBridge.toggleFloatingLyrics()));
+          },
+          isFloatingLyricsVisible: function() {
+            return Promise.resolve(Boolean(window.LilycoAndroidBridge.isFloatingLyricsVisible()));
+          },
           listAgents: function() { return Promise.resolve([]); },
           switchAgent: function() { return Promise.reject(new Error("agent switching is desktop-only")); }
         });
+        if (window.location.origin === "https://music.lilyco42.top" && !window.lxmnNative) {
+          window.lxmnNative = {
+            lyric: {
+              open: function() { return Promise.resolve(Boolean(window.LilycoAndroidBridge.toggleFloatingLyrics())); },
+              close: function() {
+                if (window.LilycoAndroidBridge.isFloatingLyricsVisible()) {
+                  window.LilycoAndroidBridge.toggleFloatingLyrics();
+                }
+                return Promise.resolve(true);
+              },
+              isOpen: function() { return Promise.resolve(Boolean(window.LilycoAndroidBridge.isFloatingLyricsVisible())); },
+              isLocked: function() { return Promise.resolve(false); },
+              setLock: function() { return Promise.resolve(false); },
+              update: function(p) {
+                try { window.LilycoAndroidBridge.onMediaState(JSON.stringify(p || {})); } catch (e) {}
+                return Promise.resolve();
+              }
+            }
+          };
+        }
       })();
     """.trimIndent()
     view.evaluateJavascript(js, null)
@@ -327,6 +406,7 @@ class MainActivity : ComponentActivity() {
   }
 
   override fun onDestroy() {
+    MediaPlaybackService.onControlListener = null
     magpieEngine.stop()
     pendingUpload?.onReceiveValue(null)
     pendingUpload = null

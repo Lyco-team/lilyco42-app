@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod lyrics_overlay;
 mod magpie;
 mod updater;
 
@@ -56,14 +57,49 @@ const BRIDGE_INIT_SCRIPT: &str = r#"(function(){
     syncMagpie: function(cfg) { return call("magpie_sync", cfg); },
     openMagpie: function(opts) { return call("magpie_open", opts || null); },
     listAgents: function() { return call("magpie_list_agents", null); },
-    switchAgent: function(cfg) { return call("magpie_switch_agent", cfg); }
+    switchAgent: function(cfg) { return call("magpie_switch_agent", cfg); },
+    openLyricsOverlay: function() { return call("lyrics_open", null); },
+    closeLyricsOverlay: function() { return call("lyrics_close", null); },
+    toggleLyricsOverlay: function() { return call("lyrics_toggle", null); },
+    setLyricsLock: function(locked) { return call("lyrics_set_lock", { locked: !!locked }); },
+    getLyricsStatus: function() { return call("lyrics_status", null); }
   });
+  if (origin === "https://music.lilyco42.top" && !window.lxmnNative) {
+    window.lxmnNative = {
+      lyric: {
+        open: function(payload) { return call("lyrics_open", payload || null).then(function(){ return true; }); },
+        close: function() { return call("lyrics_close", null).then(function(){ return true; }); },
+        isOpen: function() { return call("lyrics_status", null).then(function(s){ return !!(s && s.open); }); },
+        isLocked: function() { return call("lyrics_status", null).then(function(s){ return !!(s && s.locked); }); },
+        setLock: function(locked) { return call("lyrics_set_lock", { locked: !!locked }).then(function(){ return !!locked; }); },
+        update: function(payload) {
+          try { window.ipc.postMessage(JSON.stringify({ type: "media_state", payload: payload || {} })); } catch (e) {}
+          return Promise.resolve();
+        }
+      }
+    };
+  }
 })();"#;
 
 enum UserEvent {
     Navigate(String),
     UpdateAvailable(updater::UpdateNotice),
     BridgeReply(String),
+    MediaState(lyrics_overlay::MediaStatePayload),
+    LyricsAction {
+        id: String,
+        action: String,
+        payload: Value,
+    },
+    OverlayCmd(lyrics_overlay::OverlayCommand),
+}
+
+#[derive(Debug, Deserialize)]
+struct MediaStateEnvelope {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    payload: lyrics_overlay::MediaStatePayload,
 }
 
 #[derive(Debug, Deserialize)]
@@ -175,6 +211,21 @@ fn format_bridge_callback(id: &str, ok: bool, data: &Value) -> Option<String> {
 struct IpcOutcome {
     reply_js: String,
     navigate_to: Option<String>,
+}
+
+fn parse_media_state_envelope(raw: &str) -> Option<lyrics_overlay::MediaStatePayload> {
+    let env: MediaStateEnvelope = serde_json::from_str(raw).ok()?;
+    if env.kind != "media_state" {
+        return None;
+    }
+    Some(env.payload.sanitized())
+}
+
+fn is_lyrics_action(action: &str) -> bool {
+    matches!(
+        action,
+        "lyrics_open" | "lyrics_close" | "lyrics_toggle" | "lyrics_set_lock" | "lyrics_status"
+    )
 }
 
 fn dispatch_ipc(raw: &str, data_root: Option<&std::path::Path>) -> Option<IpcOutcome> {
@@ -347,6 +398,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if !ipc_policy.allows_navigation(&origin) {
                 return;
             }
+            if let Some(media) = parse_media_state_envelope(req.body()) {
+                let _ = ipc_proxy.send_event(UserEvent::MediaState(media));
+                return;
+            }
+            if let Ok(msg) = serde_json::from_str::<IpcMessage>(req.body()) {
+                if is_lyrics_action(&msg.action) {
+                    let _ = ipc_proxy.send_event(UserEvent::LyricsAction {
+                        id: msg.id,
+                        action: msg.action,
+                        payload: msg.payload,
+                    });
+                    return;
+                }
+            }
             if let Some(outcome) = dispatch_ipc(req.body(), ipc_root.as_deref()) {
                 let _ = ipc_proxy.send_event(UserEvent::BridgeReply(outcome.reply_js));
                 if let Some(target) = outcome.navigate_to {
@@ -382,7 +447,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let webview = builder.build(&window)?;
 
     let base_title = m.name.clone();
-    event_loop.run(move |event, _, flow| {
+    let main_window_id = window.id();
+    let overlay_proxy = event_loop.create_proxy();
+    let mut overlay: Option<lyrics_overlay::LyricsOverlay> = None;
+    let mut latest_media = lyrics_overlay::MediaStatePayload::default();
+
+    event_loop.run(move |event, target, flow| {
         *flow = ControlFlow::Wait;
         match event {
             Event::UserEvent(UserEvent::Navigate(url)) => {
@@ -394,11 +464,122 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Event::UserEvent(UserEvent::BridgeReply(js)) => {
                 let _ = webview.evaluate_script(&js);
             }
+            Event::UserEvent(UserEvent::MediaState(media)) => {
+                latest_media = media;
+                if let Some(ov) = overlay.as_ref() {
+                    ov.push_state(&latest_media);
+                }
+            }
+            Event::UserEvent(UserEvent::LyricsAction {
+                id,
+                action,
+                payload,
+            }) => {
+                let (ok, data) = match action.as_str() {
+                    "lyrics_open" => {
+                        if overlay.is_none() {
+                            match lyrics_overlay::LyricsOverlay::spawn(
+                                target,
+                                overlay_proxy.clone(),
+                                UserEvent::OverlayCmd,
+                                &latest_media,
+                            ) {
+                                Ok(ov) => overlay = Some(ov),
+                                Err(err) => {
+                                    if let Some(js) = format_bridge_callback(
+                                        &id,
+                                        false,
+                                        &Value::String(err.to_string()),
+                                    ) {
+                                        let _ = webview.evaluate_script(&js);
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                        (
+                            true,
+                            json!({ "open": overlay.is_some(), "locked": overlay.as_ref().is_some_and(|o| o.is_locked()) }),
+                        )
+                    }
+                    "lyrics_close" => {
+                        overlay = None;
+                        (true, json!({ "open": false, "locked": false }))
+                    }
+                    "lyrics_toggle" => {
+                        if let Some(ov) = overlay.as_mut() {
+                            if ov.is_locked() {
+                                ov.set_locked(false);
+                            } else {
+                                overlay = None;
+                            }
+                        } else if let Ok(ov) = lyrics_overlay::LyricsOverlay::spawn(
+                            target,
+                            overlay_proxy.clone(),
+                            UserEvent::OverlayCmd,
+                            &latest_media,
+                        ) {
+                            overlay = Some(ov);
+                        }
+                        (
+                            true,
+                            json!({ "open": overlay.is_some(), "locked": overlay.as_ref().is_some_and(|o| o.is_locked()) }),
+                        )
+                    }
+                    "lyrics_set_lock" => {
+                        let locked = payload
+                            .get("locked")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if let Some(ov) = overlay.as_mut() {
+                            ov.set_locked(locked);
+                        }
+                        (
+                            true,
+                            json!({ "open": overlay.is_some(), "locked": overlay.as_ref().is_some_and(|o| o.is_locked()) }),
+                        )
+                    }
+                    "lyrics_status" => (
+                        true,
+                        json!({ "open": overlay.is_some(), "locked": overlay.as_ref().is_some_and(|o| o.is_locked()) }),
+                    ),
+                    _ => (false, Value::String("unsupported lyrics action".into())),
+                };
+                if let Some(js) = format_bridge_callback(&id, ok, &data) {
+                    let _ = webview.evaluate_script(&js);
+                }
+            }
+            Event::UserEvent(UserEvent::OverlayCmd(cmd)) => match cmd {
+                lyrics_overlay::OverlayCommand::Drag => {
+                    if let Some(ov) = overlay.as_ref() {
+                        ov.drag();
+                    }
+                }
+                lyrics_overlay::OverlayCommand::Lock => {
+                    if let Some(ov) = overlay.as_mut() {
+                        ov.set_locked(true);
+                    }
+                }
+                lyrics_overlay::OverlayCommand::Close => {
+                    overlay = None;
+                }
+                lyrics_overlay::OverlayCommand::Control { action } => {
+                    if let Some(js) = lyrics_overlay::format_media_control_js(&action) {
+                        let _ = webview.evaluate_script(&js);
+                    }
+                }
+            },
             Event::WindowEvent {
+                window_id,
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                *flow = ControlFlow::Exit;
+                if window_id == main_window_id {
+                    overlay = None;
+                    *flow = ControlFlow::Exit;
+                } else if overlay.as_ref().is_some_and(|o| o.id() == window_id) {
+                    overlay = None;
+                }
             }
             _ => {}
         }
@@ -484,5 +665,20 @@ mod tests {
         .expect("error callback");
         assert!(out.reply_js.contains("false"));
         assert!(out.reply_js.contains("invalid agent name"));
+    }
+
+    #[test]
+    fn parses_media_state_envelope_and_recognizes_lyrics_actions() {
+        let state = parse_media_state_envelope(
+            r#"{"type":"media_state","payload":{"title":"Song","artist":"Singer","playing":true,"line":"Hello"}}"#,
+        )
+        .expect("valid media_state");
+        assert_eq!(state.title, "Song");
+        assert_eq!(state.line, "Hello");
+        assert!(state.playing);
+        assert!(parse_media_state_envelope(r#"{"type":"other","payload":{}}"#).is_none());
+        assert!(is_lyrics_action("lyrics_open"));
+        assert!(is_lyrics_action("lyrics_toggle"));
+        assert!(!is_lyrics_action("magpie_status"));
     }
 }
