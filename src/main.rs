@@ -51,7 +51,7 @@ const BRIDGE_INIT_SCRIPT: &str = r#"(function(){
     });
   }
   window.LilycoNative = Object.freeze({
-    version: "0.5.0",
+    version: "0.5.1",
     getMagpieStatus: function() { return call("magpie_status", null); },
     syncMagpie: function(cfg) { return call("magpie_sync", cfg); },
     openMagpie: function(opts) { return call("magpie_open", opts || null); },
