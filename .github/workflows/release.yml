@@ -201,14 +201,51 @@ jobs:
         run: |
           ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
           echo "version=$ver" >> "$GITHUB_OUTPUT"
+      - name: Decode Android release keystore
+        id: sign
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${KEYSTORE_B64:-}" ]; then
+            ks="${RUNNER_TEMP}/lilyco42-app-release.jks"
+            printf '%s' "$KEYSTORE_B64" | base64 --decode > "$ks"
+            chmod 600 "$ks"
+            echo "keystore_path=$ks" >> "$GITHUB_OUTPUT"
+            echo "has_release_key=true" >> "$GITHUB_OUTPUT"
+          else
+            if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+              echo "::error::Missing KEYSTORE secret on release tag build; refusing to publish debug-signed APK"
+              exit 1
+            fi
+            echo "has_release_key=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Test and assemble Android APK
-        run: gradle -p android testDebugUnitTest assembleDebug --no-daemon
+        env:
+          KEYSTORE_PATH: ${{ steps.sign.outputs.keystore_path }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.sign.outputs.has_release_key }}" = "true" ]; then
+            gradle -p android testDebugUnitTest assembleRelease --no-daemon
+          else
+            gradle -p android testDebugUnitTest assembleDebug --no-daemon
+          fi
       - name: Package Android APK
         run: |
           set -euo pipefail
           VER="${{ steps.meta.outputs.version }}"
           mkdir -p dist
-          cp android/app/build/outputs/apk/debug/app-debug.apk "dist/lilyco42-app-${VER}-android-universal.apk"
+          if [ "${{ steps.sign.outputs.has_release_key }}" = "true" ]; then
+            cp android/app/build/outputs/apk/release/app-release.apk "dist/lilyco42-app-${VER}-android-universal.apk"
+          else
+            cp android/app/build/outputs/apk/debug/app-debug.apk "dist/lilyco42-app-${VER}-android-universal.apk"
+          fi
           test -s "dist/lilyco42-app-${VER}-android-universal.apk"
           (cd dist && sha256sum "lilyco42-app-${VER}-android-universal.apk" > "lilyco42-app-${VER}-android-universal.apk.sha256")
       - uses: actions/upload-artifact@v4

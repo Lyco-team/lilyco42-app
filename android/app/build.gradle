@@ -21,9 +21,30 @@ android {
     }
   }
 
+  signingConfigs {
+    release {
+      def ksPath = System.getenv('KEYSTORE_PATH')
+      def ksPass = System.getenv('STORE_PASSWORD')
+      def kAlias = System.getenv('KEY_ALIAS')
+      def kPass = System.getenv('KEY_PASSWORD')
+      if (ksPath && ksPass && kAlias && kPass && file(ksPath).exists()) {
+        storeFile file(ksPath)
+        storePassword ksPass
+        keyAlias kAlias
+        keyPassword kPass
+        enableV1Signing true
+        enableV2Signing true
+        enableV3Signing true
+      }
+    }
+  }
+
   buildTypes {
     release {
       minifyEnabled false
+      if (signingConfigs.release.storeFile != null) {
+        signingConfig signingConfigs.release
+      }
     }
   }
 

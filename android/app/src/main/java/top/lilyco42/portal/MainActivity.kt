@@ -109,14 +109,25 @@ class MainActivity : ComponentActivity() {
 
   private fun showUpdateDialog(info: UpdateChecker.UpdateInfo) {
     if (isFinishing || isDestroyed) return
-    AlertDialog.Builder(this)
+    val primaryLabel = if (info.isCnMirror) "夸克极速下载" else "立即下载"
+    val message = if (info.isCnMirror) {
+      "Lilyco 客户端已有新版本 v${info.version}，大陆网络推荐通过夸克网盘满速下载。"
+    } else {
+      "Lilyco 客户端已有新版本 v${info.version}，点击即可下载最新 Android APK 安装包。"
+    }
+    val builder = AlertDialog.Builder(this)
       .setTitle("发现新版本 v${info.version}")
-      .setMessage("Lilyco 客户端已有新版本，点击即可下载最新 Android APK 安装包。")
-      .setPositiveButton("立即下载") { _, _ ->
+      .setMessage(message)
+      .setPositiveButton(primaryLabel) { _, _ ->
         openExternalUrl(info.downloadUrl)
       }
       .setNegativeButton("稍后", null)
-      .show()
+    if (!info.fallbackUrl.isNullOrBlank()) {
+      builder.setNeutralButton("官方直链 / 备用") { _, _ ->
+        openExternalUrl(info.fallbackUrl)
+      }
+    }
+    builder.show()
   }
 
   private inner class AndroidNativeBridge {
